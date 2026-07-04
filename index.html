@@ -1,0 +1,3097 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#060e1e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="競艇AI">
+<title>競艇予想アナライザー</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #060e1e; }
+  #loading { color: #6b8ab8; font-family: sans-serif; font-size: 14px; text-align: center; padding: 60px 20px; }
+</style>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+</head>
+<body>
+<div id="root"><div id="loading">⏳ 読み込み中…（初回は数秒かかります）</div></div>
+<div id="err" style="display:none; position:fixed; bottom:0; left:0; right:0; background:#5a0a10; color:#ffb3bb; font-size:11px; padding:8px 12px; z-index:9999; white-space:pre-wrap; font-family:monospace;"></div>
+<script>
+  // エラーを画面に表示（スマホでの不具合報告用）
+  function showErr(msg) {
+    var d = document.getElementById("err");
+    if (d) { d.style.display = "block"; d.textContent = "⚠️ エラー: " + msg; }
+  }
+  window.addEventListener("error", function(e){ showErr((e.message || e.error || "") + (e.lineno ? " (行" + e.lineno + ")" : "")); });
+  window.addEventListener("unhandledrejection", function(e){ showErr(String(e.reason || "")); });
+</script>
+<script type="text/babel" data-presets="react">
+const { useState, useRef, useEffect, Fragment } = React;
+
+const LANE_COLORS = [
+  { bg: "#fff", color: "#000" },
+  { bg: "#111", color: "#fff" },
+  { bg: "#e53935", color: "#fff" },
+  { bg: "#1e88e5", color: "#fff" },
+  { bg: "#fdd835", color: "#000" },
+  { bg: "#43a047", color: "#fff" },
+];
+
+const GRADE_WEIGHT = { A1: 4, A2: 3, B1: 2, B2: 1 };
+
+const VENUE_IN_RATE = {
+  "01": { name: "桐生",   rate: 49.5 }, "02": { name: "戸田",   rate: 44.2 },
+  "03": { name: "江戸川", rate: 38.5 }, "04": { name: "平和島", rate: 46.8 },
+  "05": { name: "多摩川", rate: 52.1 }, "06": { name: "浜名湖", rate: 51.3 },
+  "07": { name: "蒲郡",   rate: 56.8 }, "08": { name: "常滑",   rate: 56.2 },
+  "09": { name: "津",     rate: 53.4 }, "10": { name: "三国",   rate: 50.8 },
+  "11": { name: "びわこ", rate: 46.2 }, "12": { name: "住之江", rate: 58.0 },
+  "13": { name: "尼崎",   rate: 57.1 }, "14": { name: "鳴門",   rate: 52.6 },
+  "15": { name: "丸亀",   rate: 54.3 }, "16": { name: "児島",   rate: 55.9 },
+  "17": { name: "宮島",   rate: 53.8 }, "18": { name: "徳山",   rate: 62.5 },
+  "19": { name: "下関",   rate: 59.9 }, "20": { name: "若松",   rate: 57.8 },
+  "21": { name: "芦屋",   rate: 58.9 }, "22": { name: "福岡",   rate: 55.4 },
+  "23": { name: "唐津",   rate: 53.1 }, "24": { name: "大村",   rate: 62.2 },
+};
+
+// 全24場の水面特性（決まり手傾向）
+// makuri: 捲りが決まりやすい度, sashi: 差しが決まりやすい度, in: イン堅い度（各-2〜+3）
+const VENUE_TRAIT = {
+  "01": { makuri: 1, sashi: 0, in: 0, note: "標準" },
+  "02": { makuri: 3, sashi: 1, in: -2, note: "まくり水面・イン弱" },      // 戸田
+  "03": { makuri: 2, sashi: 2, in: -3, note: "難水面・荒れやすい" },       // 江戸川
+  "04": { makuri: 2, sashi: 1, in: -1, note: "海水・風でまくり差し" },     // 平和島
+  "05": { makuri: 0, sashi: 1, in: 1, note: "標準やや差し" },             // 多摩川
+  "06": { makuri: 1, sashi: 1, in: 1, note: "広水面" },                  // 浜名湖
+  "07": { makuri: 1, sashi: 1, in: 1, note: "ナイター標準" },            // 蒲郡
+  "08": { makuri: 1, sashi: 0, in: 1, note: "標準" },                   // 常滑
+  "09": { makuri: 1, sashi: 1, in: 0, note: "風の影響大" },             // 津
+  "10": { makuri: 1, sashi: 1, in: 0, note: "標準" },                   // 三国
+  "11": { makuri: 2, sashi: 0, in: -1, note: "まくり傾向" },            // びわこ
+  "12": { makuri: 0, sashi: 1, in: 2, note: "静水・イン強" },           // 住之江
+  "13": { makuri: 0, sashi: 2, in: 1, note: "差し水面" },               // 尼崎
+  "14": { makuri: 1, sashi: 1, in: 0, note: "標準" },                   // 鳴門
+  "15": { makuri: 0, sashi: 1, in: 2, note: "イン強・差し" },           // 丸亀
+  "16": { makuri: 1, sashi: 1, in: 1, note: "標準" },                   // 児島
+  "17": { makuri: 1, sashi: 1, in: 1, note: "潮の影響" },               // 宮島
+  "18": { makuri: 0, sashi: 1, in: 3, note: "イン超堅い" },             // 徳山
+  "19": { makuri: 0, sashi: 1, in: 2, note: "イン堅い" },               // 下関
+  "20": { makuri: 1, sashi: 1, in: 1, note: "ナイター標準" },           // 若松
+  "21": { makuri: 0, sashi: 1, in: 2, note: "イン強" },                 // 芦屋
+  "22": { makuri: 1, sashi: 2, in: 0, note: "うねり・差し" },           // 福岡
+  "23": { makuri: 1, sashi: 1, in: 1, note: "標準" },                   // 唐津
+  "24": { makuri: 0, sashi: 1, in: 3, note: "イン日本一" },             // 大村
+};
+
+// 全24場のコース別1着率（マクール 2025年データ）
+const COURSE_RATE = {
+  "01": [48.3, 12.0, 13.3, 15.1, 8.9, 2.7],
+  "02": [43.3, 16.1, 16.6, 13.7, 7.3, 3.2],
+  "03": [45.8, 19.8, 13.3, 12.9, 6.8, 1.9],
+  "04": [46.3, 16.5, 15.0, 13.5, 6.3, 2.8],
+  "05": [52.9, 14.1, 14.5, 10.0, 6.3, 2.4],
+  "06": [50.7, 14.2, 15.7, 11.3, 7.0, 1.3],
+  "07": [56.6, 13.0, 13.1, 12.2, 3.9, 1.4],
+  "08": [58.5, 11.1, 11.2, 12.2, 5.8, 1.5],
+  "09": [57.1, 12.9, 11.5, 9.7, 6.9, 2.1],
+  "10": [51.8, 14.4, 15.1, 10.2, 6.8, 2.0],
+  "11": [50.6, 13.9, 14.7, 11.4, 7.7, 1.9],
+  "12": [54.7, 14.7, 13.0, 10.6, 6.0, 1.5],
+  "13": [56.2, 11.9, 13.1, 10.4, 6.3, 2.3],
+  "14": [47.7, 14.3, 15.6, 12.0, 8.4, 2.4],
+  "15": [57.6, 13.6, 11.7, 8.3, 6.7, 2.4],
+  "16": [57.5, 12.0, 13.1, 9.8, 5.2, 2.6],
+  "17": [56.4, 12.9, 11.8, 10.6, 6.7, 1.9],
+  "18": [63.5, 11.4, 11.5, 8.7, 4.0, 1.1],
+  "19": [58.7, 14.2, 10.9, 10.2, 4.5, 1.8],
+  "20": [54.3, 11.9, 12.5, 11.1, 7.3, 3.2],
+  "21": [55.8, 11.3, 11.7, 11.7, 7.2, 2.6],
+  "22": [54.1, 14.9, 16.6, 9.1, 4.3, 1.3],
+  "23": [53.4, 15.3, 13.4, 10.3, 6.0, 2.0],
+  "24": [60.8, 12.0, 12.7, 7.5, 5.8, 1.4],
+};
+
+function getLaneBonus(venueCode) {
+  const rate = VENUE_IN_RATE[venueCode]?.rate ?? 55;
+  const in1 = Math.round(20 + (rate - 55) * 0.6);
+  return { 1: in1, 2: 14, 3: 8, 4: 4, 5: 2, 6: 0 };
+}
+
+// ===== 場ごとの個別補正ルール =====
+// 各場のコードをキーに、(boat, allBoats) を受けて加点/減点を返す関数を定義
+// boat: 対象艇、allBoats: 全艇配列。戻り値は加減点(number)。
+// 新しい場を追加する時はここに { "コード": (boat, boats) => {...} } を足すだけ
+const VENUE_RULES = {
+  // 戸田（02）：まくり水面
+  "02": (boat, boats) => {
+    let adj = 0;
+    const b1 = boats.find(b => b.lane === 1);
+    const makurareHigh = b1 && b1.makurare1 !== null && b1.makurare1 >= 15;
+    if (boat.lane === 3 && boat.makuriRate !== null && boat.makuriRate >= 10) {
+      adj += 16;
+      if (makurareHigh) adj += 6;
+    }
+    if (boat.lane === 4 && boat.makuriRate !== null && boat.makuriRate >= 10) {
+      adj += 16;
+      if (makurareHigh) adj += 6;
+    }
+    if (boat.lane === 1 && makurareHigh) {
+      adj -= 18;
+    }
+    return adj;
+  },
+  // 平和島（04）：潮位がイン逃げに影響
+  "04": (boat, boats, extra) => {
+    let adj = 0;
+    const tide = parseFloat(extra?.tideLevel);
+    if (isNaN(tide)) return 0;  // 潮位未入力なら補正なし
+    // 1号艇のイン逃げ評価を潮位で補正
+    if (boat.lane === 1) {
+      if (tide < 120) adj -= 18;        // イン逃げ確率30%台、大きく下げる
+      else if (tide < 175) adj -= 6;    // 40%台、やや下げる
+      else adj += 12;                    // 60%以上、上げる
+    }
+    // 潮位が低い（イン不利）時は差し・まくり勢が有利
+    if (boat.lane >= 2 && tide < 120) adj += 4;
+    if ((boat.lane === 3 || boat.lane === 4) && tide < 120) adj += 3; // センターはさらに
+    return adj;
+  },
+  // 多摩川（05）：4号艇のST順位・捲り率、向かい風
+  "05": (boat, boats, extra) => {
+    let adj = 0;
+    const b3 = boats.find(b => b.lane === 3);
+    const b4 = boats.find(b => b.lane === 4);
+
+    if (boat.lane === 4) {
+      // ① 4号艇 vs 3号艇の展示ST比較（速い＝数値が小さい）
+      const st4 = b4 && !b4.isF ? parseFloat(b4.st) : NaN;
+      const st3 = b3 && !b3.isF ? parseFloat(b3.st) : NaN;
+      if (!isNaN(st4) && !isNaN(st3)) {
+        if (st4 < st3) adj += 12;   // 4号艇の方が速い→勝率16%級、加点
+        else adj -= 6;              // 3号艇の方が速い→勝率8%級、減点
+      }
+      // ② 4号艇の捲り率
+      if (boat.makuriRate !== null && !isNaN(boat.makuriRate)) {
+        if (boat.makuriRate >= 10) adj += 16;  // 1着率23%級、大きく加点
+        else if (boat.makuriRate === 0) adj -= 8; // 1着率5%級、減点
+      }
+    }
+
+    // ③ 向かい風5m以上で1号艇のイン逃げ評価アップ
+    const spd = parseFloat(extra?.windSpd) || 0;
+    if (boat.lane === 1 && extra?.windDir === "向かい風" && spd >= 5) {
+      adj += 12;
+    }
+    return adj;
+  },
+  // 鳴門（14）：1号艇の捲られ率でイン逃げ率が変動、3号艇の捲りが勝負
+  "14": (boat, boats) => {
+    let adj = 0;
+    const b1 = boats.find(b => b.lane === 1);
+    const mkr = b1 && b1.makurare1 !== null ? b1.makurare1 : null;
+    if (boat.lane === 1 && mkr !== null && !isNaN(mkr)) {
+      if (mkr >= 15) adj -= 18;
+      else if (mkr >= 10) adj -= 6;
+    }
+    if (boat.lane === 3 && boat.makuriRate !== null && !isNaN(boat.makuriRate)) {
+      if (boat.makuriRate >= 10) {
+        adj += 16;
+        if (mkr !== null && mkr >= 15) adj += 6;
+      } else {
+        adj -= 8;
+      }
+    }
+    return adj;
+  },
+  // 尼崎（13）：イン逃げ堅い、逃げ率高い選手はさらに有利、差され率でイン逃げ率変動
+  "13": (boat, boats) => {
+    let adj = 0;
+    if (boat.lane !== 1) return 0;
+    const b1 = boats.find(b => b.lane === 1);
+    if (b1 && b1.nigeRate !== null && !isNaN(b1.nigeRate) && b1.nigeRate >= 60) {
+      adj += 12;
+    }
+    const sasare = b1 ? b1.sasare1 : null;
+    if (sasare !== null && !isNaN(sasare)) {
+      if (sasare >= 15) adj -= 12;
+      else if (sasare >= 10) adj -= 4;
+      else adj += 8;
+    }
+    return adj;
+  },
+  // 住之江（12）：奇数艇有利、3号艇の捲り、差し水面で1号艇の差され率が影響
+  "12": (boat, boats) => {
+    let adj = 0;
+    const b1 = boats.find(b => b.lane === 1);
+    const sasare = b1 ? b1.sasare1 : null;
+    if (boat.lane === 3 || boat.lane === 5) adj += 4;
+    if (boat.lane === 3 && boat.makuriRate !== null && !isNaN(boat.makuriRate)) {
+      if (boat.makuriRate >= 15) adj += 16;
+      else if (boat.makuriRate === 0) adj -= 6;
+    }
+    if (boat.lane === 1 && sasare !== null && !isNaN(sasare)) {
+      if (sasare >= 20) adj -= 18;
+      else if (sasare >= 10) adj -= 2;
+      else if (sasare < 5) adj += 8;
+      else adj += 3;
+    }
+    return adj;
+  },
+  // 下関（19）：イン逃げ強いが差され率で変動、1周タイム最速艇が浮上
+  "19": (boat, boats) => {
+    let adj = 0;
+    const b1 = boats.find(b => b.lane === 1);
+
+    // ① 1号艇：差され率でイン逃げ率を補正
+    if (boat.lane === 1) {
+      const sasare = b1 ? b1.sasare1 : null;
+      if (sasare !== null && !isNaN(sasare)) {
+        if (sasare >= 20) adj -= 12;       // 40%台
+        else if (sasare >= 15) adj -= 6;   // 50%台
+        else if (sasare >= 10) adj += 0;   // 60%台、標準
+        else adj += 8;                      // 70%台、堅い
+      }
+    }
+
+    // ② 展示の1周タイムが最速の艇を加点（コースごとに効果が違う）
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    if (laps.length >= 2) {
+      const fastest = Math.min(...laps.map(x => x.lap));
+      if (parseFloat(boat.lap1) === fastest) {
+        // 下関データの1着率上昇幅に比例（1〜3コース+9%, 4+6%, 5+7%, 6+2%）
+        const lapBonus = { 1: 14, 2: 15, 3: 15, 4: 10, 5: 12, 6: 3 };
+        adj += lapBonus[boat.lane] || 10;
+      }
+    }
+    return adj;
+  },
+  // 徳山（18）：イン堅いが1周タイム1位が強烈、差し水面で2・4・5が頭に来やすい
+  "18": (boat, boats) => {
+    let adj = 0;
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    if (laps.length >= 2) {
+      const fastest = Math.min(...laps.map(x => x.lap));
+      if (parseFloat(boat.lap1) === fastest) {
+        const lapBonus = { 1: 10, 2: 18, 3: 10, 4: 16, 5: 18, 6: 3 };
+        adj += lapBonus[boat.lane] || 10;
+        if (boat.lane === 2 || boat.lane === 4) adj += 4;
+      }
+    }
+    return adj;
+  },
+  // 宮島（17）：捲り水面、1周タイム1位が効く、3号艇の捲りが勝負
+  "17": (boat, boats) => {
+    let adj = 0;
+    const b1 = boats.find(b => b.lane === 1);
+    const makurare = b1 ? b1.makurare1 : null;
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    if (laps.length >= 2) {
+      const fastest = Math.min(...laps.map(x => x.lap));
+      if (parseFloat(boat.lap1) === fastest) {
+        const lapBonus = { 1: 13, 2: 12, 3: 18, 4: 10, 5: 11, 6: 6 };
+        adj += lapBonus[boat.lane] || 10;
+      }
+    }
+    if (boat.lane === 3 && boat.makuriRate !== null && !isNaN(boat.makuriRate)) {
+      if (makurare !== null && makurare >= 10 && boat.makuriRate >= 15) {
+        adj += 16;
+      } else if (boat.makuriRate >= 15) {
+        adj += 8;
+      }
+    }
+    return adj;
+  },
+  // 浜名湖（06）：広水面、1号艇の1周タイム絶対値でイン逃げ率が大きく変動
+  "06": (boat, boats) => {
+    let adj = 0;
+    if (boat.lane !== 1) return 0;
+    const lap = parseFloat(boat.lap1);
+    if (isNaN(lap)) return 0;
+    if (lap < 36.5) adj += 14;
+    else if (lap >= 38.0) adj -= 18;
+    return adj;
+  },
+  // 蒲郡（07）：1周タイム1位の影響、1着率は2号艇・3連対率は5号艇に強く出る
+  "07": (boat, boats) => {
+    let adj = 0;
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    if (laps.length >= 2) {
+      const fastest = Math.min(...laps.map(x => x.lap));
+      if (parseFloat(boat.lap1) === fastest) {
+        const lapBonus = { 1: 10, 2: 18, 3: 13, 4: 8, 5: 12, 6: 3 };
+        adj += lapBonus[boat.lane] || 10;
+      }
+    }
+    if (boat.lane === 1) {
+      const lap = parseFloat(boat.lap1);
+      if (!isNaN(lap)) {
+        if (lap < 36.5) adj += 14;
+        else if (lap >= 38.0) adj -= 16;
+      }
+    }
+    return adj;
+  },
+  // 常滑（08）：4号艇が1周1位でアタマ、6号艇のダブルタイムが激アツ、1号艇の遅タイムは影響小
+  "08": (boat, boats) => {
+    let adj = 0;
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    const exhs = boats
+      .map(b => ({ lane: b.lane, exh: parseFloat(b.exhibition) }))
+      .filter(x => !isNaN(x.exh));
+    if (laps.length >= 2) {
+      const fastestLap = Math.min(...laps.map(x => x.lap));
+      if (parseFloat(boat.lap1) === fastestLap) {
+        const lapBonus = { 1: 8, 2: 13, 3: 12, 4: 18, 5: 10, 6: 5 };
+        adj += lapBonus[boat.lane] || 10;
+      }
+    }
+    if (boat.lane === 6 && laps.length >= 2 && exhs.length >= 2) {
+      const fastestLap = Math.min(...laps.map(x => x.lap));
+      const fastestExh = Math.min(...exhs.map(x => x.exh));
+      if (parseFloat(boat.lap1) === fastestLap && parseFloat(boat.exhibition) === fastestExh) {
+        adj += 18;
+      }
+    }
+    return adj;
+  },
+  // 児島（16）：1周タイム1位＋ダブルタイム理論、1号艇のGOD/DEATH（閾値37.5）
+  "16": (boat, boats) => {
+    let adj = 0;
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    const exhs = boats
+      .map(b => ({ lane: b.lane, exh: parseFloat(b.exhibition) }))
+      .filter(x => !isNaN(x.exh));
+    const isLapFastest = laps.length >= 2 &&
+      parseFloat(boat.lap1) === Math.min(...laps.map(x => x.lap));
+    const isExhFastest = exhs.length >= 2 &&
+      parseFloat(boat.exhibition) === Math.min(...exhs.map(x => x.exh));
+    if (isLapFastest) {
+      const lapBonus = { 1: 13, 2: 13, 3: 8, 4: 10, 5: 9, 6: 3 };
+      adj += lapBonus[boat.lane] || 10;
+    }
+    if (isLapFastest && isExhFastest) {
+      const dblBonus = { 1: 4, 2: 2, 3: 10, 4: 8, 5: 4, 6: 0 };
+      adj += dblBonus[boat.lane] || 0;
+    }
+    if (boat.lane === 1) {
+      const lap = parseFloat(boat.lap1);
+      if (!isNaN(lap)) {
+        if (lap < 36.5) adj += 14;
+        else if (lap >= 37.5) adj -= 12;
+      }
+    }
+    return adj;
+  },
+  // 丸亀（15）：1周タイム1位＋ダブルタイム理論、1号艇のGOD/DEATH（GOD閾値37.0）
+  "15": (boat, boats) => {
+    let adj = 0;
+    const laps = boats
+      .map(b => ({ lane: b.lane, lap: parseFloat(b.lap1) }))
+      .filter(x => !isNaN(x.lap));
+    const exhs = boats
+      .map(b => ({ lane: b.lane, exh: parseFloat(b.exhibition) }))
+      .filter(x => !isNaN(x.exh));
+    const isLapFastest = laps.length >= 2 &&
+      parseFloat(boat.lap1) === Math.min(...laps.map(x => x.lap));
+    const isExhFastest = exhs.length >= 2 &&
+      parseFloat(boat.exhibition) === Math.min(...exhs.map(x => x.exh));
+
+    // ① 1周タイム最速の加点（丸亀データの上昇幅：1+5,2+9,3+8,4+5,5+5,6+2%）
+    if (isLapFastest) {
+      const lapBonus = { 1: 9, 2: 14, 3: 13, 4: 9, 5: 9, 6: 3 };
+      adj += lapBonus[boat.lane] || 10;
+    }
+
+    // ② ダブルタイム理論（1周＋展示の両方1位）
+    if (isLapFastest && isExhFastest) {
+      const dblBonus = { 1: 6, 2: 3, 3: 5, 4: 2, 5: 5, 6: 3 };
+      adj += dblBonus[boat.lane] || 0;
+    }
+
+    // ③ 1号艇のGOD/DEATH TIME（丸亀はGOD閾値37.0と甘め）
+    if (boat.lane === 1) {
+      const lap = parseFloat(boat.lap1);
+      if (!isNaN(lap)) {
+        if (lap < 37.0) adj += 14;        // GOD TIME：1着率69%
+        else if (lap >= 38.0) adj -= 16;  // DEATH TIME：1着率45%
+      }
+    }
+    return adj;
+  },
+  // 三国（10）：1号艇の回り足タイムでイン逃げ率が変動
+  "10": (boat, boats) => {
+    let adj = 0;
+    if (boat.lane !== 1) return 0;
+    const m = parseFloat(boat.mawari);
+    if (isNaN(m)) return 0;
+    if (m < 5.3) adj += 18;
+    else if (m < 5.5) adj += 9;
+    else if (m < 5.7) adj += 0;
+    else if (m < 5.9) adj -= 2;
+    else adj -= 14;
+    return adj;
+  },
+  // 若松（20）：SUM理論（展示T＋周回Tの平均差）がコースごとに強く影響＋潮位
+  "20": (boat, boats, extra) => {
+    let adj = 0;
+    const sd = boat.sumDiff;
+    if (sd !== null && !isNaN(sd)) {
+      // コース別の感度係数（点/秒）。1〜3コースは影響大、4〜6は小
+      const coef = { 1: 18, 2: 14, 3: 11, 4: 9, 5: 5, 6: 2 };
+      adj += sd * (coef[boat.lane] || 8);
+    }
+    // 潮位：80cm以上でイン逃げしやすい（1号艇）
+    const tide = parseFloat(extra?.tideLevel);
+    if (!isNaN(tide)) {
+      if (boat.lane === 1) {
+        if (tide >= 80) adj += 10;   // イン逃げ有利
+        else adj -= 10;              // 80cm未満はイン不利
+      } else if (tide < 80) {
+        adj += 3;                     // 低潮位は他艇がやや浮上
+      }
+    }
+    // 潮の流れ：追い潮（満潮へ）はイン逃げ有利、向かい潮（干潮へ）は不利
+    if (boat.lane === 1) {
+      if (extra?.tideFlow === "追い潮") {
+        adj += 6;
+        if (!isNaN(tide) && tide >= 80) adj += 4; // 80cm以上＋追い潮はさらに堅い
+      } else if (extra?.tideFlow === "向かい潮") {
+        adj -= 6;
+      }
+    } else if (extra?.tideFlow === "向かい潮") {
+      if (boat.lane !== 1) adj += 2; // 向かい潮は他艇がやや浮上
+      if (boat.lane === 3 || boat.lane === 4) adj += 3; // センターのまくり有利
+    }
+    return Math.round(adj);
+  },
+  // 芦屋（21）：SUM理論＋3号艇まくり差し率＋企画レース別（レース番号で攻略が変わる）
+  "21": (boat, boats, extra) => {
+    let adj = 0;
+    const b1 = boats.find(b => b.lane === 1);
+    const b2 = boats.find(b => b.lane === 2);
+    const raceNo = parseInt(extra?.raceNo);
+
+    // ① SUM理論（芦屋データの感度）
+    const sd = boat.sumDiff;
+    if (sd !== null && !isNaN(sd)) {
+      const coef = { 1: 16, 2: 14, 3: 13, 4: 16, 5: 7, 6: 3 };
+      adj += sd * (coef[boat.lane] || 8);
+    }
+
+    // ② 3号艇のまくり差し率（直近1年）：10%以上で+14%、0%で-6%
+    // ※女子戦は捲り差しがほぼ決まらないので加点しない
+    if (boat.lane === 3 && boat.makurizashiRate !== null && !isNaN(boat.makurizashiRate) && extra?.raceGrade !== "女子戦") {
+      if (boat.makurizashiRate >= 10) adj += 16;
+      else if (boat.makurizashiRate === 0) adj -= 6;
+    }
+
+    // ③ 企画レース別（芦屋の番組：2R W戦 / 4R Y戦 / 7R 進入固定）
+    if (raceNo === 7) {
+      // 進入固定レース（全員B級）：1号艇差され率・2号艇差し率で頭予想
+      if (boat.lane === 1 && b1 && b1.sasare1 !== null && !isNaN(b1.sasare1)) {
+        if (b1.sasare1 >= 20) adj -= 18;       // イン逃げ-24%
+        else if (b1.sasare1 < 15) adj += 14;   // イン逃げ+19%
+      }
+      if (boat.lane === 2 && boat.sashiRate !== null && !isNaN(boat.sashiRate)) {
+        if (boat.sashiRate >= 9) adj += 18;    // 2号艇1着率+25%
+        else if (boat.sashiRate < 3) adj -= 10; // 2号艇1着率-13%
+      }
+    } else if (raceNo === 4) {
+      // サンライズY戦（A級・1号艇超有利）：2号艇差し率・3号艇まくり差し率で紐
+      if (boat.lane === 1) adj += 10;          // 1号艇超有利
+      if (boat.lane === 2 && boat.sashiRate !== null && !isNaN(boat.sashiRate)) {
+        if (boat.sashiRate >= 10) adj += 12;   // 1-2が44%
+        else adj -= 4;
+      }
+      if (boat.lane === 3 && boat.makurizashiRate !== null && !isNaN(boat.makurizashiRate)) {
+        if (boat.makurizashiRate >= 5) adj += 12; // 1-3が43%
+      }
+    } else if (raceNo === 2) {
+      // サンライズW戦（A級・まくり警戒）：1号艇捲られ率・4号艇捲り率
+      if (boat.lane === 1 && b1 && b1.makurare1 !== null && !isNaN(b1.makurare1)) {
+        if (b1.makurare1 >= 10) adj -= 6;      // イン逃げ-8%
+        else adj += 12;                         // イン逃げ+16%
+      }
+      if (boat.lane === 4 && boat.makuriRate !== null && !isNaN(boat.makuriRate)) {
+        if (boat.makuriRate >= 5) adj += 12;   // 4号艇1着率+14%
+        else adj -= 8;                          // 4号艇1着率-10%
+      }
+    }
+    return Math.round(adj);
+  },
+  // 唐津（23）：モーター重視の水面。特に2コースの選手のモーターが大事
+  "23": (boat, boats) => {
+    let adj = 0;
+    const m2 = parseFloat(boat.motor2);
+    if (isNaN(m2)) return 0;
+    // ① 全艇：モーター2連対率が高い艇を加点（唐津はモーター場）
+    if (m2 >= 40) adj += 8;
+    else if (m2 >= 35) adj += 4;
+    else if (m2 < 28) adj -= 4;
+    // ② 2コース（2号艇）のモーターが特に重要：40%近いと軸・頭にできる
+    if (boat.lane === 2) {
+      if (m2 >= 40) adj += 16;       // 軸・頭候補
+      else if (m2 >= 37) adj += 10;  // 40%近い→軸候補
+      else if (m2 >= 33) adj += 4;
+      else if (m2 < 28) adj -= 4;
+    }
+    return Math.round(adj);
+  },
+  // 福岡（22）：干潮/満潮が1号艇に影響＋3コースの捲り巧者
+  "22": (boat, boats, extra) => {
+    let adj = 0;
+    const b3 = boats.find(b => b.lane === 3);
+    const tide = extra?.tideState; // 干潮/満潮
+    // 3号艇が捲り巧者か（捲り率15%以上）
+    const b3Makuri = b3 ? parseFloat(b3.makuriRate) : NaN;
+    const b3IsMakuri = !isNaN(b3Makuri) && b3Makuri >= 15;
+
+    // ① 潮の状態（1号艇）
+    if (boat.lane === 1) {
+      if (tide === "干潮") adj += 12;   // 勝率63%（基本53%から+10%）
+      // 満潮は基本（53%）なので±0
+      // ② 満潮 かつ 3号艇捲り巧者 → 1号艇大幅ダウン（53%→38%）
+      if (tide === "満潮" && b3IsMakuri) adj -= 16;
+      // 干潮でも3号艇捲り巧者なら多少警戒
+      else if (b3IsMakuri) adj -= 6;
+    }
+    // ③ 3号艇に捲り巧者 → 3号艇大幅アップ（14%→28%）
+    if (boat.lane === 3 && b3IsMakuri) adj += 16;
+    return Math.round(adj);
+  },
+};
+
+function getVenueAdjust(venueCode, boat, boats, extra) {
+  const rule = VENUE_RULES[venueCode];
+  if (!rule) return 0;
+  return rule(boat, boats, extra) || 0;
+}
+
+// 各場の攻略ポイント（人が読む用の箇条書き）。未実装の場はキーなし＝非表示
+const VENUE_GUIDE = {
+  "02": { title: "戸田（まくり水面）", points: [
+    "差し・まくりが決まりやすく1号艇が不安定な水面",
+    "3・4号艇の捲り率10%以上 → まくり本命に大きく加点",
+    "1号艇の捲られ率15%以上 → イン逃げ警戒（減点）",
+  ]},
+  "04": { title: "平和島（潮位が影響）", points: [
+    "潮位が1号艇のイン逃げに影響。潮位を入力すると判定",
+    "175cm以上 → イン逃げ有利（60%超）",
+    "120cm未満 → イン不利、差し・まくり狙い",
+  ]},
+  "05": { title: "多摩川", points: [
+    "4号艇のまくりが軸。展示STが3号艇より速い・捲り率10%以上で評価",
+    "4号艇の捲り率0% → 評価を下げる",
+    "1号艇は向かい風5m以上で有利",
+  ]},
+  "06": { title: "浜名湖（広水面）", points: [
+    "1周タイムが重要",
+    "1号艇の1周タイム36.5秒未満 → 有利",
+    "38.0秒以上 → イン逃げ危険",
+  ]},
+  "07": { title: "蒲郡", points: [
+    "1周タイム最速艇を評価（特に2号艇、5号艇は3連対に影響）",
+    "1号艇の1周タイム36.5秒未満 → 有利、38.0秒以上 → 危険",
+  ]},
+  "08": { title: "常滑", points: [
+    "4号艇のアタマ（まくり）が決まりやすい",
+    "6号艇のダブルタイム（1周＆展示が最速）→ 一発警戒",
+    "1号艇のDEATH TIMEは影響少なめ",
+  ]},
+  "10": { title: "三国（回り足が重要）", points: [
+    "1号艇の回り足タイムがイン逃げ率を左右",
+    "5.3秒未満 → GOD（イン逃げ+24%）",
+    "5.9秒以上 → DEATH（-10%）。展示の周り足を入力で判定",
+  ]},
+  "12": { title: "住之江（差し水面・奇数有利）", points: [
+    "3・5号艇が有利な水面",
+    "3号艇の捲り率15%以上 → 大きく評価",
+    "1号艇の差され率20%以上 → 危険",
+  ]},
+  "13": { title: "尼崎（差し水面・イン堅）", points: [
+    "イン逃げが堅い水面",
+    "1号艇の逃げ率60%以上 → 有利",
+    "差され率15%以上 → 差し警戒",
+  ]},
+  "14": { title: "鳴門", points: [
+    "3号艇のまくりが決まりやすい",
+    "1号艇の捲られ率15%以上 → 危険",
+    "3号艇の捲り率10%以上 → 評価",
+  ]},
+  "15": { title: "丸亀", points: [
+    "1周タイム最速艇を評価＋ダブルタイム理論",
+    "1号艇の1周タイム37.0秒未満 → 有利（GOD閾値甘め）",
+    "38.0秒以上 → 危険",
+  ]},
+  "16": { title: "児島", points: [
+    "1周タイム最速艇を評価＋ダブルタイム理論（3号艇が効く）",
+    "1号艇の1周タイム36.5秒未満 → 有利",
+    "37.5秒以上 → 危険（DEATH閾値シビア）",
+  ]},
+  "17": { title: "宮島（まくり水面）", points: [
+    "1周タイム最速艇を評価（3号艇が効く）",
+    "3号艇の捲り率15%以上 → 評価（1号艇捲られ率が高いと更に）",
+  ]},
+  "18": { title: "徳山（イン堅・差し水面）", points: [
+    "1周タイム最速艇を評価（2・4号艇が特に効く）",
+  ]},
+  "19": { title: "下関", points: [
+    "1周タイム最速艇を評価",
+    "1号艇の差され率20%以上 → 危険、10%未満 → イン信頼",
+  ]},
+  "20": { title: "若松（SUM理論・潮位）", points: [
+    "シンSUM理論（展示T＋周回T＋直線/回り足の平均差）が強く影響。1〜3コースほど効く",
+    "潮位80cm以上 → イン逃げ有利、未満 → 不利",
+    "追い潮（満潮へ）→ イン有利、向かい潮（干潮へ）→ まくり有利",
+  ]},
+  "21": { title: "芦屋（企画レースで攻略が変わる）", points: [
+    "SUM理論＋3号艇のまくり差し率（10%以上で評価）",
+    "2R W戦：A級でまくり警戒。4号艇の捲り率5%以上で浮上",
+    "4R Y戦：1号艇超有利。2号艇差し率・3号艇まくり差し率で紐",
+    "7R 進入固定（B級）：1号艇差され率20%以上で頭崩れ、2号艇差し率9%以上で差し台頭",
+  ]},
+  "22": { title: "福岡（干潮/満潮が影響）", points: [
+    "干潮 → 1号艇有利（63%）、満潮 → 基本（53%）",
+    "3コースに捲り巧者（捲り率15%以上）→ 3号艇が14%→28%に倍増",
+    "満潮＋3コース捲り巧者 → 1号艇が53%→38%に大幅ダウン（荒れ）",
+  ]},
+  "23": { title: "唐津（モーターが重要）", points: [
+    "モーター2連対率が高い艇を評価",
+    "特に2コースの選手のモーターが大事",
+    "2号艇のモーター2連対率40%近い → 軸・頭にできる",
+  ]},
+};
+
+function getWindBonus(direction, speed) {
+  const spd = parseFloat(speed) || 0;
+  const b = [0, 0, 0, 0, 0, 0];
+  if (spd < 1) return b;
+  if (direction === "向かい風") {
+    if (spd >= 3) { b[0] += 5; b[1] += 3; }
+    if (spd >= 6) { b[0] += 5; b[1] += 3; b[2] += 1; }
+  } else if (direction === "追い風") {
+    if (spd >= 3) { b[0] -= 5; b[3] += 3; b[4] += 4; b[5] += 5; }
+    if (spd >= 6) { b[0] -= 5; b[3] += 3; b[4] += 4; b[5] += 5; }
+  } else if (direction === "横風（左）" || direction === "横風（右）") {
+    if (spd >= 4) { b[2] += 3; b[3] += 4; b[4] += 4; b[5] += 3; b[0] -= 3; }
+    if (spd >= 6) { b[2] += 3; b[3] += 3; b[4] += 3; b[5] += 3; }
+  }
+  return b;
+}
+
+function getFPenalty(grade) { return grade === "A1" ? -4 : -18; }
+
+// スリット隊形を予想（展示ST優先、なければ平均ST）。イン逃げへの影響を返す
+// order＝展示並び順（進入）。あればコース基準、なければ枠なり(1-6)で判定
+function detectFormation(boats, order) {
+  const courses = (order && order.length === 6) ? order : [1, 2, 3, 4, 5, 6]; // courses[i] = コースi+1に入る艇番
+  const boatAt = c => boats.find(b => b.lane === courses[c - 1]); // コースc の艇
+  // 各艇の予想ST（展示ST優先、なければ平均ST。F艇は除外）
+  const stOf = b => {
+    if (!b || b.isF) return null;
+    const exh = parseFloat(b.st);
+    if (!isNaN(exh)) return exh;
+    const avg = parseFloat(b.avgST);
+    return isNaN(avg) ? null : avg;
+  };
+  const cst = {}; // コース番号 -> ST
+  for (let c = 1; c <= 6; c++) cst[c] = stOf(boatAt(c));
+  const inST = cst[1]; // イン（コース1）の艇のST
+  const inLane = courses[0];
+  const valid = Object.entries(cst).filter(([, s]) => s !== null).map(([c, s]) => ({ course: +c, st: s }));
+  if (inST === null || valid.length < 4) return { formation: null, inAdj: 0, inLane, note: "" };
+
+  const sorted = [...valid].sort((a, b) => a.st - b.st);
+  const inRank = sorted.findIndex(x => x.course === 1) + 1;
+  const c2 = cst[2], c3 = cst[3];
+  const outer = [4, 5, 6].map(c => cst[c]).filter(s => s !== null);
+  const outerMin = outer.length ? Math.min(...outer) : 99;
+  const spread = sorted[sorted.length - 1].st - sorted[0].st;
+
+  let formation = "横一線", inAdj = 0, note = "";
+  if (inRank === 1 && inST <= sorted[1].st - 0.03) {
+    formation = "内側先行（イン先攻）"; inAdj = 8; note = "イン艇が先行 → イン逃げ有利";
+  } else if (outerMin <= inST - 0.05) {
+    formation = "ダッシュ/外側先行"; inAdj = -8; note = "外側勢が先行 → まくり警戒";
+  } else if (c3 !== null && c3 <= inST - 0.05) {
+    formation = "③コースの先攻め"; inAdj = -8; note = "3コースが先攻め → イン逃げにくい";
+  } else if (inRank >= 4) {
+    // 展示ST順位補正（-6〜-18）と重複するため軽めに
+    formation = "イン艇が遅れる"; inAdj = -6; note = "イン艇のスタートが遅い → イン不利、差し・まくり警戒";
+  } else if (c2 !== null && inST <= c2 + 0.02 && sorted.slice(0, 2).every(x => x.course <= 2)) {
+    formation = "①②先行"; inAdj = 4; note = "イン・2コースが先行 → イン本線";
+  } else if (spread < 0.06) {
+    formation = "横一線"; inAdj = 0; note = "スタートが揃う → 標準";
+  } else {
+    formation = "標準隊形"; inAdj = 0; note = "";
+  }
+  return { formation, inAdj, inLane, note };
+}
+
+// シンSUM理論：展示T＋周回T＋（直線T／なければ回り足）の3要素で平均差を出す
+function calcSumDiff(boats, venueCode) {
+  const num = v => (v === "" || v === null || v === undefined) ? NaN : parseFloat(v);
+  const valid = boats.filter(b => !isNaN(num(b.lap1)) && !isNaN(num(b.exhibition)));
+  if (valid.length < 2) {
+    return boats.map(b => (!isNaN(num(b.lap1)) && !isNaN(num(b.exhibition)))
+      ? { ...b, sumDiff: null, sumType: null } : { ...b, sumDiff: null, sumType: null });
+  }
+  // 3要素目：全艇に直線があれば「直線」、なければ全艇に回り足があれば「回り足」、なければ2要素
+  // ただし三国(10)は回り足が効く水面なので、回り足があれば直線より優先
+  const allChoku = valid.every(b => !isNaN(num(b.chokusen)));
+  const allMawari = valid.every(b => !isNaN(num(b.mawari)));
+  const mawariFirst = venueCode === "10"; // 三国は回り足優先
+  let thirdKey;
+  if (mawariFirst) {
+    thirdKey = allMawari ? "mawari" : (allChoku ? "chokusen" : null);
+  } else {
+    thirdKey = allChoku ? "chokusen" : (allMawari ? "mawari" : null);
+  }
+  const sumType = thirdKey === "chokusen" ? "直線" : thirdKey === "mawari" ? "回り足" : "2要素";
+
+  const sumOf = b => num(b.lap1) + num(b.exhibition) + (thirdKey ? num(b[thirdKey]) : 0);
+  const sums = valid.map(sumOf);
+  const avg = sums.reduce((a, c) => a + c, 0) / sums.length;
+  return boats.map(b => {
+    if (isNaN(num(b.lap1)) || isNaN(num(b.exhibition))) return { ...b, sumDiff: null, sumType: null };
+    const mySum = sumOf(b);
+    return { ...b, sumDiff: parseFloat((avg - mySum).toFixed(2)), sumType };
+  });
+}
+
+function calcDoubleTime(boats) {
+  const laps = boats.filter(b => b.lap1 !== "").map(b => ({ lane: b.lane, v: parseFloat(b.lap1) }));
+  const exhs = boats.filter(b => b.exhibition !== "").map(b => ({ lane: b.lane, v: parseFloat(b.exhibition) }));
+  if (!laps.length || !exhs.length) return new Set();
+  const minL = Math.min(...laps.map(b => b.v));
+  const minE = Math.min(...exhs.map(b => b.v));
+  const lapBest = laps.filter(b => b.v === minL).map(b => b.lane);
+  const exhBest = exhs.filter(b => b.v === minE).map(b => b.lane);
+  return new Set(lapBest.filter(l => exhBest.includes(l)));
+}
+
+function calcSlitAlert(boats, order) {
+  const slit = new Set();        // スリットアラート（展示0.1速い）
+  const superSlit = new Set();   // スーパースリット（一撃捲り）
+  const tenkai = new Set();      // 展開注意（スーパースリット艇の後続）
+  const okure = new Set();       // 出遅れ浮上（前艇のSTが遅く自分が浮上）
+  const sorted = (order && order.length === 6)
+    ? order.map(lane => boats.find(b => b.lane === lane)).filter(Boolean)
+    : boats;
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i], prev = sorted[i - 1];
+    const curExh = parseFloat(cur.exhibition), prevExh = parseFloat(prev.exhibition);
+
+    // 前艇出遅れ判定：進入順で前の艇のSTが自分より0.15以上遅い→自分が浮上
+    const curST = parseFloat(cur.st), prevST = parseFloat(prev.st);
+    if (!cur.isF && !isNaN(curST) && !isNaN(prevST) && (prevST - curST) >= 0.15) {
+      okure.add(cur.lane);
+    }
+
+    if (isNaN(curExh) || isNaN(prevExh)) continue;
+    const exhFast = (prevExh - curExh) >= 0.1;
+    if (!exhFast) continue;
+    slit.add(cur.lane);
+    // ST順位で判定
+    const curRank = cur.stRank, prevRank = prev.stRank;
+    const rankBetter = curRank !== null && prevRank !== null &&
+                       !isNaN(curRank) && !isNaN(prevRank) &&
+                       (prevRank - curRank) >= 0.5;
+    // 捲り率が高い（決まり手の捲り率15%以上）
+    const makuriHigh = cur.makuriRate !== null && !isNaN(cur.makuriRate) && cur.makuriRate >= 15;
+    // 一撃捲り：展示速い ＋（ST順位が良い または 捲り率が高い）
+    if (rankBetter || makuriHigh) {
+      superSlit.add(cur.lane);
+      for (let j = i + 1; j < sorted.length; j++) {
+        tenkai.add(sorted[j].lane);
+      }
+    }
+  }
+  return { slit, superSlit, tenkai, okure };
+}
+
+// 女子戦の1号艇イン逃げ率を差され率×捲られ率から算出（女子平均50%）
+function joshiInRate(sasare, makurare) {
+  if (sasare < 5) {
+    if (makurare < 10) return 79;
+    if (makurare < 20) return 74;
+    if (makurare < 40) return 63;
+    return 35;
+  } else if (sasare < 20) {
+    // 5〜20%未満：表1と表2の中間（補間）
+    if (makurare < 15) return 67;
+    if (makurare < 25) return 55;
+    return 32;
+  } else if (sasare < 30) {
+    if (makurare < 15) return 55;
+    if (makurare < 25) return 43;
+    return 24;
+  } else {
+    // 差され率30%以上
+    if (makurare < 10) return 38;
+    if (makurare < 15) return 34;
+    if (makurare < 20) return 24;
+    return 20;
+  }
+}
+
+// 女子戦の追加補正（スリットアラート・ダブルタイム・1周タイム1位・2号艇差し率）
+function joshiExtraAdjust(boat, boats) {
+  let adj = 0;
+  const lane = boat.lane;
+  // 1周タイム・展示タイムの最速判定
+  const laps = boats.map(b => ({ lane: b.lane, v: parseFloat(b.lap1) })).filter(x => !isNaN(x.v));
+  const exhs = boats.map(b => ({ lane: b.lane, v: parseFloat(b.exhibition) })).filter(x => !isNaN(x.v));
+  const myLap = parseFloat(boat.lap1), myExh = parseFloat(boat.exhibition);
+  const isLapFastest = laps.length >= 2 && !isNaN(myLap) && myLap === Math.min(...laps.map(x => x.v));
+  const isExhFastest = exhs.length >= 2 && !isNaN(myExh) && myExh === Math.min(...exhs.map(x => x.v));
+
+  // ① ダブルタイム理論（女子戦版）：1周＋展示の両方で1位。4号艇が大きく上がる
+  if (isLapFastest && isExhFastest) {
+    const dbl = { 1: 8, 2: 12, 3: 22, 4: 13, 5: 3, 6: 2 };
+    adj += dbl[lane] || 0;
+  } else if (isLapFastest) {
+    // ② 1周タイム1位（女子戦版）
+    const lap1st = { 1: 4, 2: 10, 3: 11, 4: 7, 5: 3, 6: 0 };
+    adj += lap1st[lane] || 0;
+  }
+
+  // ③ スリットアラート（女子戦版）：展示タイムが隣（1つ内）より0.1秒早い。4号艇は上がらない
+  if (lane >= 2 && !isNaN(myExh)) {
+    const prev = boats.find(b => b.lane === lane - 1);
+    const prevExh = prev ? parseFloat(prev.exhibition) : NaN;
+    if (!isNaN(prevExh)) {
+      const slitPlus = { 2: 11, 3: 10, 4: 3, 5: 5, 6: 3 };
+      const slitMinus = { 2: -13, 3: -2, 4: -3, 5: -3, 6: -1 };
+      if (myExh <= prevExh - 0.1) adj += slitPlus[lane] || 0;       // 0.1秒早い
+      else if (myExh >= prevExh + 0.1) adj += slitMinus[lane] || 0; // 0.1秒遅い
+    }
+  }
+
+  // ④ 2号艇の差し率（女子戦で重要）：15%以上で3連対率77%、10〜15%で70%
+  if (lane === 2 && boat.sashiRate !== null && !isNaN(boat.sashiRate)) {
+    if (boat.sashiRate >= 15) adj += 12;
+    else if (boat.sashiRate >= 10) adj += 6;
+  }
+
+  return adj;
+}
+
+function scoreBoats(boats, venueCode, windDir, windSpd, order, raceGrade = "一般", extra = {}) {
+  const doubleSet = calcDoubleTime(boats);
+  const { slit, superSlit, tenkai, okure } = calcSlitAlert(boats, order);
+  const fm = detectFormation(boats, order); // スリット隊形（イン艇に適用）
+  const LANE_BONUS = getLaneBonus(venueCode);
+  const WIND_BONUS = getWindBonus(windDir, windSpd);
+  const trait = VENUE_TRAIT[venueCode] || { makuri: 0, sashi: 0, in: 0 };
+  // 1号艇のやられ率（噛み合い判定用）
+  const boat1 = boats.find(b => b.lane === 1);
+  const sasare1 = boat1 ? boat1.sasare1 : null;
+  const makurare1 = boat1 ? boat1.makurare1 : null;
+
+  // 展示STの順位を計算（速い順、F艇は最下位扱い）
+  const stList = boats.map(b => ({
+    lane: b.lane,
+    st: b.isF ? 99 : (isNaN(parseFloat(b.st)) ? 99 : parseFloat(b.st)),
+  })).sort((a, c) => a.st - c.st);
+  const exhSTRank = {}; // lane -> 順位(1〜6)
+  stList.forEach((x, idx) => { exhSTRank[x.lane] = x.st === 99 ? null : idx + 1; });
+
+  return boats.map(b => {
+    // ===== グループ1: 基礎点（レース条件） 最大約35 =====
+    let base = 0;
+    base += LANE_BONUS[b.lane] || 0;              // コース・場（1号艇で約20）
+    if (b.lane === 1) {                            // レース種別はインに反映
+      if (raceGrade === "SG") base += 8;
+      else if (raceGrade === "G1") base += 6;
+      else if (raceGrade === "G2") base += 4;
+      else if (raceGrade === "G3") base += 2;
+    }
+    // 女子戦：イン逃げ率がやや下がり荒れやすい。1号艇は差され率×捲られ率で精密判定
+    if (raceGrade === "女子戦") {
+      if (b.lane === 1) {
+        const sasare = b.sasare1, makurare = b.makurare1;
+        if (sasare !== null && makurare !== null && !isNaN(sasare) && !isNaN(makurare)) {
+          // 差され率×捲られ率からイン逃げ率を算出（女子平均50%基準）
+          const inR = joshiInRate(sasare, makurare);
+          base += (inR - 50) * 0.6;
+        } else {
+          base += (b.grade === "A1") ? -3 : -8; // データ無し時のデフォルト
+        }
+      } else if (b.lane === 3 || b.lane === 4) base += 4; // 差し・まくり台頭
+      else if (b.lane === 2) base += 2;
+      else base += 2;                                     // 5・6コースも浮上余地
+      // 女子戦の追加補正（スリットアラート・ダブルタイム・1周タイム・2号艇差し率）
+      base += joshiExtraAdjust(b, boats);
+    }
+    // 水面特性補正
+    if (b.lane === 1) base += trait.in * 3;                       // イン堅い場は1号艇加点
+    if (b.lane === 2) base += trait.sashi * 2.5;                  // 差し水面は2コース加点
+    if (b.lane === 3 || b.lane === 4) base += trait.makuri * 2.5; // まくり水面はセンター加点
+    if ((b.lane === 5 || b.lane === 6) && trait.in < 0) base += 3; // イン弱い荒れ水面は外も浮上
+
+    // ===== グループ2: モーター力（機力） 最大約30 =====
+    let motor = 0;
+    if (b.sumDiff !== null && !isNaN(b.sumDiff)) motor += b.sumDiff * 25;  // SUM理論
+    if (b.motorKouken !== null && !isNaN(b.motorKouken)) motor += b.motorKouken * 7; // 貢献P
+    if (b.motor2 !== null && !isNaN(b.motor2)) motor += (b.motor2 - 30) * 0.12;     // モーター2連率
+    const isDouble = doubleSet.has(b.lane);
+    if (isDouble) motor += 12;                     // ダブルタイム
+
+    // ===== グループ3: 選手力 最大約30 =====
+    let player = 0;
+    player += (GRADE_WEIGHT[b.grade] || 0) * 4;    // グレード（A1で16）
+    if (b.winRate !== null && !isNaN(b.winRate)) player += b.winRate * 0.18;  // 1着率
+    if (b.place2 !== null && !isNaN(b.place2)) player += b.place2 * 0.08;     // 2連率
+    if (b.place3 !== null && !isNaN(b.place3)) player += b.place3 * 0.04;     // 3連率
+    // 平均ST
+    if (b.avgST !== null && !isNaN(b.avgST)) {
+      if (b.avgST <= 0.15) player += 6;
+      else if (b.avgST <= 0.17) player += 3;
+      else if (b.avgST >= 0.20) player -= 3;
+    }
+    // ST順位（小さいほど良い、3.0が平均的）
+    if (b.stRank !== null && !isNaN(b.stRank)) {
+      player += (3.5 - b.stRank) * 3;
+    }
+    // 決まり手
+    if (b.lane === 1 && b.nigeRate !== null && !isNaN(b.nigeRate)) {
+      player += b.nigeRate * 0.12;
+    } else if (b.lane > 1 && b.kimariRate !== null && !isNaN(b.kimariRate)) {
+      player += b.kimariRate * 0.18;
+    }
+    // 捲り率が高い艇への加点（展開を作る力）
+    if (b.makuriRate !== null && !isNaN(b.makuriRate) && b.makuriRate >= 15) {
+      player += (b.makuriRate - 15) * 0.3;
+    }
+    // 決まり手の噛み合い加点（1号艇のやられ率 × この艇の決め率）
+    if (b.lane > 1) {
+      if (sasare1 !== null && sasare1 >= 10 && b.sashiRate !== null && b.sashiRate >= 8) {
+        player += 6 + (trait.sashi >= 2 ? 4 : 0);  // 差し噛み合い＋水面相性
+      }
+      if (makurare1 !== null && makurare1 >= 10 && b.makuriRate !== null && b.makuriRate >= 8) {
+        player += 6 + (trait.makuri >= 2 ? 4 : 0);  // 捲り噛み合い＋水面相性
+      }
+    }
+
+    // ===== グループ4: 当日展開補正（上振れ・下振れ） =====
+    let adjust = 0;
+    adjust += WIND_BONUS[b.lane - 1] || 0;         // 風
+    const isSlit = slit.has(b.lane);
+    const isSuperSlit = superSlit.has(b.lane);
+    const isTenkai = tenkai.has(b.lane);
+    const isOkure = okure.has(b.lane);
+    if (isSuperSlit) adjust += 16;                  // スーパースリット（一撃捲り）
+    else if (isSlit && raceGrade !== "女子戦") adjust += 8; // スリットアラート（女子戦は女子戦版の数値で加点済み）
+    if (isTenkai) adjust += 12;                      // 展開注意（連動の可能性）強化
+    if (isOkure) adjust += 10;                       // 前艇出遅れで浮上
+    if (b.gender === "F" && raceGrade !== "女子戦") adjust -= 8; // 女性（混合戦のみハンデ。女子戦は全員女子なので無効）
+    // ST（当日）とF
+    const isF = b.isF === true;
+    if (isF) {
+      adjust += getFPenalty(b.grade);
+      const fST = parseFloat(b.st);
+      if (b.grade === "A1" && !isNaN(fST) && fST <= 0.05) adjust += 10;
+    } else {
+      const st = parseFloat(b.st);
+      if (!isNaN(st)) {
+        if (st <= 0.05) adjust += 12;
+        else if (st <= 0.10) adjust += 6;
+        else if (st <= 0.15) adjust += 2;
+        else if (st >= 0.25) adjust -= 5;
+      }
+    }
+
+    // 展示ST順位の補正（このレース内での相対的なスタートの速さ）
+    const stRk = exhSTRank[b.lane];
+    if (stRk !== null) {
+      if (b.lane === 1) {
+        // 1号艇：ST順位1〜3位なら維持、4位-6/5位-12/6位-18で逃げ評価ダウン
+        if (stRk === 4) adjust -= 6;
+        else if (stRk === 5) adjust -= 12;
+        else if (stRk === 6) adjust -= 18;
+      } else {
+        // 他艇：好スタート(1〜2位)は加点、出遅れ(5〜6位)は減点
+        if (stRk === 1) adjust += 6;
+        else if (stRk === 2) adjust += 3;
+        else if (stRk === 5) adjust -= 3;
+        else if (stRk === 6) adjust -= 6;
+      }
+    }
+
+    // 場ごとの個別補正（戸田など）
+    adjust += getVenueAdjust(venueCode, b, boats, { ...extra, raceGrade });
+
+    // スリット隊形補正（イン＝コース1に入る艇のイン逃げに影響）
+    if (b.lane === fm.inLane) {
+      adjust += fm.inAdj;
+    }
+
+    const score = base + motor + player + adjust;
+    return {
+      ...b, score, isF, isDouble, isSlit, isSuperSlit, isTenkai, isOkure, exhSTRank: stRk,
+      breakdown: { base, motor, player, adjust }
+    };
+  }).sort((a, b) => b.score - a.score);
+}
+
+function getPrediction(ranked) {
+  if (!ranked || ranked.length < 6) return null;
+  const honmei = ranked[0];                       // 頭：スコア1位
+  const jiku = [ranked[1], ranked[2]];            // 軸：スコア2・3位
+  const kiri = ranked[ranked.length - 1];         // 切り：総合スコア最下位
+  const jikuLanes = jiku.map(j => j.lane);
+  const j1 = jiku[0].lane, j2 = jiku[1].lane;
+
+  // 穴頭：一撃捲り艇を最優先、なければ穴頭候補（SUM差プラス＋A級）、それもなければスコア4位
+  const superSlitBoats = ranked.filter(b => b.isSuperSlit);
+  let anaHead = null;
+  if (superSlitBoats.length > 0) {
+    // 一撃捲り艇のうち最もスコアが高いものを穴頭に
+    anaHead = superSlitBoats.filter(b => b.lane !== honmei.lane)[0] || superSlitBoats[0];
+  }
+  const ana = anaHead || ranked.slice(1).find(b =>
+    (b.grade === "A1" || b.grade === "A2") && b.sumDiff > 0 && b.lane !== honmei.lane && !jikuLanes.includes(b.lane)
+  ) || ranked.find(b => b.lane !== honmei.lane && !jikuLanes.includes(b.lane) && b.lane !== kiri.lane);
+  const anaIsSlit = anaHead !== null;
+
+  const buyGroups = [];
+  // 3着候補：軸2艇＋スコア4位・5位（切り以外）= 流しを広げて10点を確保
+  const extra = ranked.slice(3).filter(b => b.lane !== kiri.lane).slice(0, 2).map(b => b.lane);
+  const thirdLanes = [...new Set([j1, j2, ...extra])];
+
+  // ① 本線：頭-軸-候補（軸を2着、3着に候補を流す）
+  const honsen = [];
+  jiku.forEach(j => {
+    thirdLanes.forEach(t => {
+      if (j.lane !== t) honsen.push(`${honmei.lane}-${j.lane}-${t}`);
+    });
+  });
+  buyGroups.push({ label: "本線", buys: [...new Set(honsen)], color: "#0072ff" });
+
+  // ② 折返し：頭-候補-軸（2着3着入れ替え）
+  const orikaeshi = [];
+  thirdLanes.forEach(t => {
+    jiku.forEach(j => {
+      if (t !== j.lane) orikaeshi.push(`${honmei.lane}-${t}-${j.lane}`);
+    });
+  });
+  buyGroups.push({ label: "折返し", buys: [...new Set(orikaeshi)], color: "#00aa66" });
+
+  // ③ 穴2点：穴頭を頭にした2点
+  const ana2 = [];
+  if (ana) {
+    if (anaIsSlit) {
+      const tenkaiLanes = ranked.filter(b => b.isTenkai && b.lane !== ana.lane).map(b => b.lane);
+      const p2 = honmei.lane;
+      const p3 = tenkaiLanes[0] || j1;
+      ana2.push(`${ana.lane}-${p2}-${p3}`);
+      ana2.push(`${ana.lane}-${p3}-${p2}`);
+    } else {
+      ana2.push(`${ana.lane}-${honmei.lane}-${j1}`);
+      ana2.push(`${ana.lane}-${honmei.lane}-${j2}`);
+    }
+  }
+  if (ana2.length) buyGroups.push({ label: anaIsSlit ? "穴(一撃捲り)" : "穴", buys: [...new Set(ana2)], color: "#ffaa00" });
+
+  const allBuys = [...new Set(buyGroups.flatMap(g => g.buys))];
+
+  const tenkaiBoats = ranked.filter(b => b.isTenkai);
+  const candidates = jiku;
+  return { honmei, jiku, candidates, kiri, buys: allBuys, buyGroups, ana: ana || null, anaIsSlit,
+           hasSuperSlit: superSlitBoats.length > 0, superSlitBoats, tenkaiBoats };
+}
+
+// オッズと評価から、本命/中穴/大穴の買い目を生成（本命＝◎頭-○軸の評価本線）
+function genBuysByOdds(ranked, oddsData, pred) {
+  // 各艇のスコアから強さweight（softmax）
+  const ws = {};
+  ranked.forEach(b => { ws[b.lane] = Math.exp((b.score || 0) / 18); }); // 温度18＝着率予測(calcRates)と統一
+  const sum = Object.values(ws).reduce((a, c) => a + c, 0);
+  const prob = (a, b, c) => {
+    const pa = ws[a] / sum;
+    const pb = ws[b] / (sum - ws[a]);
+    const pc = ws[c] / (sum - ws[a] - ws[b]);
+    return pa * pb * pc;
+  };
+  const all = [];
+  for (const key in oddsData) {
+    const [a, b, c] = key.split("-").map(Number);
+    if (!ws[a] || !ws[b] || !ws[c]) continue;
+    const o = oddsData[key];
+    const p = prob(a, b, c);
+    all.push({ key, odds: o, prob: p, ev: p * o, a, b, c });
+  }
+  // 評価の頭・軸・穴頭・切り
+  const honmeiLane = pred ? pred.honmei.lane : (ranked[0] && ranked[0].lane);
+  const jikuLanes = pred ? pred.jiku.map(j => j.lane) : [ranked[1]?.lane, ranked[2]?.lane];
+  const anaLane = pred && pred.ana ? pred.ana.lane : null;
+  const kiriLane = pred && pred.kiri ? pred.kiri.lane : null;
+  // 切り艇(×)を含む買い目を除外したリスト（本命・中穴用）
+  const allNoKiri = kiriLane ? all.filter(x => x.a !== kiriLane && x.b !== kiriLane && x.c !== kiriLane) : all;
+
+  // 本命：◎頭が1着固定で、○軸が2着（本線）または3着（折り返し）。的中確率の高い順
+  const honmei = allNoKiri.filter(x =>
+      x.a === honmeiLane && (jikuLanes.includes(x.b) || jikuLanes.includes(x.c))
+    ).map(x => ({ ...x, ori: !jikuLanes.includes(x.b) && jikuLanes.includes(x.c) }))
+    .sort((a, b) => b.prob - a.prob);
+  const honmeiKeys = new Set(honmei.map(x => x.key));
+  // 中穴：本命以外で◎頭1着（2着が軸以外＝3着付け・中位2着）。期待値順
+  const chuuana = allNoKiri.filter(x => !honmeiKeys.has(x.key) && x.a === honmeiLane)
+    .sort((a, b) => b.ev - a.ev);
+  const usedKeys = new Set([...honmeiKeys, ...chuuana.map(x => x.key)]);
+  // 大穴：穴頭(△候補)が1着で本命・軸を相手にした買い目を優先（荒れた時の本線）。次に高オッズ。切り艇は除外
+  const anaTargets = [honmeiLane, ...jikuLanes];
+  const ooanaMain = anaLane ? allNoKiri.filter(x => !usedKeys.has(x.key) && x.a === anaLane &&
+    (anaTargets.includes(x.b) || anaTargets.includes(x.c)))
+    .sort((a, b) => b.prob - a.prob) : [];
+  const ooanaMainKeys = new Set(ooanaMain.map(x => x.key));
+  const ooanaRest = allNoKiri.filter(x => !usedKeys.has(x.key) && !ooanaMainKeys.has(x.key) && x.odds >= 50)
+    .sort((a, b) => b.ev - a.ev);
+  const ooana = [...ooanaMain, ...ooanaRest];
+  return { honmei, chuuana, ooana };
+}
+
+// オッズ逆比例で資金配分（どれが当たっても払戻が均等＝合成オッズの考え方）
+function allocateFunds(buys, total) {
+  if (!buys.length || !total || total <= 0) return null;
+  // 予算が「点数×100円」に満たない場合は、優先度の高い順に点数を絞る
+  const maxPts = Math.floor(total / 100);
+  if (maxPts < 1) return null;
+  if (buys.length > maxPts) buys = buys.slice(0, maxPts);
+  const S = buys.reduce((a, b) => a + 1 / b.odds, 0);
+  const synthOdds = 1 / S;            // 合成オッズ（S<1ならトリガミなし）
+  const profitable = S < 1;
+  // オッズ逆比例で100円単位に配分
+  let alloc = buys.map(b => {
+    const ratio = (1 / b.odds) / S;
+    let amount = Math.round((total * ratio) / 100) * 100;
+    if (amount < 100) amount = 100;
+    return { ...b, amount };
+  });
+  // 端数調整：合計をtotalに合わせる（最小オッズ＝最大配分の艇で吸収）
+  let spent = alloc.reduce((a, b) => a + b.amount, 0);
+  let diff = total - spent;
+  if (diff !== 0) {
+    const idx = alloc.reduce((mi, b, i, arr) => b.amount > arr[mi].amount ? i : mi, 0);
+    alloc[idx] = { ...alloc[idx], amount: Math.max(100, alloc[idx].amount + diff) };
+  }
+  spent = alloc.reduce((a, b) => a + b.amount, 0);
+  alloc = alloc.map(b => ({ ...b, payout: Math.round(b.amount * b.odds) }));
+  const minPayout = Math.min(...alloc.map(b => b.payout));
+  const maxPayout = Math.max(...alloc.map(b => b.payout));
+  return { alloc, synthOdds, profitable, spent, minPayout, maxPayout };
+}
+
+// 各艇の1着率・2着率・3着率を総合スコアから算出（単体目安、合計100%にはしない）
+function calcRates(ranked) {
+  // スコアをsoftmax的に正規化して1着率の基礎を作る
+  const scores = ranked.map(b => b.score);
+  const maxS = Math.max(...scores);
+  // 温度パラメータ（小さいほど差が開く）
+  const temp = 18;
+  const exps = ranked.map(b => Math.exp((b.score - maxS) / temp));
+  const sumExp = exps.reduce((a, c) => a + c, 0);
+  return ranked.map((b, i) => {
+    const p1 = exps[i] / sumExp; // 1着確率（0〜1）
+    // 1着率（単体目安）
+    const win = p1 * 100;
+    // 2着以内率：1着を取れなかった場合に2着に来る分を加味（やや高め）
+    const place2 = Math.min(95, win + p1 * 100 * 0.7 + 12);
+    // 3着以内率：さらに広がる
+    const place3 = Math.min(98, place2 + p1 * 100 * 0.4 + 18);
+    return {
+      lane: b.lane,
+      win: Math.round(win * 10) / 10,
+      place2: Math.round(place2 * 10) / 10,
+      place3: Math.round(place3 * 10) / 10,
+    };
+  });
+}
+
+// 見送り推奨を判定（総合的に荒れ度・読みにくさを評価）
+function getMikokuri(ranked) {
+  if (!ranked || ranked.length < 6) return null;
+  const reasons = [];
+  let riskScore = 0;
+
+  const top = ranked[0];
+  const second = ranked[1];
+  const third = ranked[2];
+
+  // ① 上位艇のスコアが接近（読みにくい）
+  const gap12 = top.score - second.score;
+  const gap23 = second.score - third.score;
+  if (gap12 < 8) { riskScore += 30; reasons.push("本命と2番手が僅差"); }
+  else if (gap12 < 15) { riskScore += 15; reasons.push("上位が接近"); }
+  if (gap23 < 5) { riskScore += 15; reasons.push("2〜3番手も団子"); }
+
+  // ② 本命のスコアが低い（軸が不安定）
+  if (top.score < 40) { riskScore += 25; reasons.push("本命の評価が低い"); }
+  else if (top.score < 55) { riskScore += 12; reasons.push("本命やや不安"); }
+
+  // ③ F・荒れ要素が多い
+  const fCount = ranked.filter(b => b.isF).length;
+  if (fCount >= 2) { riskScore += 20; reasons.push(`F持ちが${fCount}艇`); }
+  else if (fCount === 1 && ranked.find(b => b.isF && b.lane === 1)) {
+    riskScore += 12; reasons.push("1号艇がF持ち");
+  }
+
+  // ④ SUM理論がバラけている（機力が拮抗）
+  const sums = ranked.map(b => b.sumDiff).filter(v => v !== null && !isNaN(v));
+  if (sums.length === 6) {
+    const sorted = [...sums].sort((a, b) => b - a);
+    if ((sorted[0] - sorted[1]) < 0.1 && sorted[0] > 0) {
+      riskScore += 12; reasons.push("機力が拮抗");
+    }
+  }
+
+  // ⑤ 捲り艇が複数（展開が荒れやすい）
+  const makuriCount = ranked.filter(b => b.isSuperSlit).length;
+  if (makuriCount >= 2) { riskScore += 15; reasons.push("一撃捲り筋が複数"); }
+
+  // 判定
+  let level, label, color;
+  if (riskScore >= 50) { level = "skip"; label = "🚫 見送り推奨"; color = "#ff4444"; }
+  else if (riskScore >= 30) { level = "caution"; label = "⚠️ 慎重に"; color = "#ffaa00"; }
+  else { level = "go"; label = "✅ 勝負どころ"; color = "#00ff88"; }
+
+  return { level, label, color, riskScore, reasons };
+}
+
+function LaneBadge({ lane, size = 34 }) {
+  const c = LANE_COLORS[lane - 1];
+  return <div style={{ width: size, height: size, borderRadius: 6, flexShrink: 0, background: c.bg, color: c.color, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, fontSize: size * 0.5 }}>{lane}</div>;
+}
+
+function ScoreBar({ value, max }) {
+  const pct = max === 0 ? 0 : Math.max(0, Math.min(100, (value / max) * 100));
+  return <div style={{ background: "#0a1628", borderRadius: 4, height: 8, width: "100%", overflow: "hidden" }}><div style={{ width: `${pct}%`, height: "100%", background: "linear-gradient(90deg,#00c6ff,#0072ff)", borderRadius: 4, transition: "width 0.5s" }} /></div>;
+}
+
+// ===== 貼り付けデータのパーサー =====
+
+// 3連単オッズをパース（ボートレース日和の頭別オッズ表）
+// 構造：各頭ブロック＝[頭番号 選手名] / [2着 3着 オッズ ×5列] / [3着 オッズ ×5列]×3 / 合成 / 2単
+function parseOdds(text) {
+  const lines = text.split("\n").map(l => l.replace(/\u3000/g, " ").trim()).filter(Boolean);
+  const odds = {}; // "1-2-3" → 21.0
+  let head = null, cols = [], row = 0;
+  for (const line of lines) {
+    const cells = line.split(/[\t ]+/).map(c => c.trim()).filter(c => c !== "");
+    if (cells.length === 0) continue;
+    // 頭ブロック開始：1セル目が1-6の数字、2セル目が数値でない（選手名）
+    if (cells.length === 2 && /^[1-6]$/.test(cells[0]) && isNaN(parseFloat(cells[1]))) {
+      head = parseInt(cells[0]); cols = []; row = 0; continue;
+    }
+    if (head === null) continue;
+    if (cells[0].startsWith("合成") || cells[0].startsWith("2単")) continue;
+    if (row === 0) {
+      // [2着, 3着, オッズ] × 最大5列
+      for (let c = 0; c * 3 + 2 < cells.length + 1; c++) {
+        const i = c * 3;
+        if (i + 2 >= cells.length + 0) { if (i + 2 > cells.length - 1) break; }
+        const ni = parseInt(cells[i]), san = parseInt(cells[i + 1]), o = parseFloat(cells[i + 2]);
+        if (ni >= 1 && ni <= 6 && san >= 1 && san <= 6 && !isNaN(o)) {
+          cols[c] = ni;
+          odds[`${head}-${ni}-${san}`] = o;
+        }
+      }
+    } else if (row <= 3) {
+      // [3着, オッズ] × 最大5列（2着は列ごとに継続）
+      for (let c = 0; c * 2 + 1 < cells.length; c++) {
+        const i = c * 2;
+        const san = parseInt(cells[i]), o = parseFloat(cells[i + 1]);
+        const ni = cols[c];
+        if (ni && san >= 1 && san <= 6 && !isNaN(o)) {
+          odds[`${head}-${ni}-${san}`] = o;
+        }
+      }
+    }
+    row++;
+  }
+  return odds;
+}
+
+// 展示情報をパース（展示・周回・ST）
+function parseExhibition(text) {
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const data = { exhibition: [], lap1: [], st: [], order: [], mawari: [], chokusen: [] };
+  for (const line of lines) {
+    const cells = line.split(/[\t\s]+/).filter(Boolean);
+    const label = cells[0];
+    const nums = cells.slice(1);
+    if (label === "進入") {
+      data.order = nums.map(Number).filter(n => n >= 1 && n <= 6);
+    } else if (label === "展示") {
+      data.exhibition = nums.map(parseFloat);
+    } else if (label === "周回") {
+      data.lap1 = nums.map(parseFloat);
+    } else if (label === "周り足" || label === "まわり足" || label === "回り足") {
+      data.mawari = nums.map(parseFloat);
+    } else if (label === "直線" || label === "ちょくせん") {
+      data.chokusen = nums.map(parseFloat);
+    } else if (label === "ST") {
+      data.st = nums.map(s => s.replace(/^\./, "0.").replace(/^F/i, ""));
+      data.stRaw = nums;
+    }
+  }
+  return data;
+}
+
+// 勝率系をパース（直近3ヶ月優先、なければ今期）
+function parseWinRate(text, period = "3ヶ月") {
+  const result = { win: [], place2: [], place3: [] };
+  // 期間ラベルのマッピング
+  const periodLabel = {
+    "今期": "今期", "6ヶ月": "直近6ヶ月", "3ヶ月": "直近3ヶ月", "1ヶ月": "直近1ヶ月",
+  }[period] || "直近3ヶ月";
+  const sections = text.split(/(?=1着率|2連対率|3連対率)/);
+  for (const sec of sections) {
+    let key = null;
+    if (sec.startsWith("1着率")) key = "win";
+    else if (sec.startsWith("2連対率")) key = "place2";
+    else if (sec.startsWith("3連対率")) key = "place3";
+    if (!key) continue;
+
+    const pickNums = (block) => {
+      const pcts = [];
+      const matches = block.match(/([\d.]+)%/g) || [];
+      for (const m of matches) {
+        pcts.push(parseFloat(m));
+        if (pcts.length === 6) break;
+      }
+      return pcts.length === 6 ? pcts : null;
+    };
+
+    const normalized = sec.replace(/直近\s*\n?\s*(\d+ヶ月)/g, "直近$1"); // 「直近\n3ヶ月」→「直近3ヶ月」
+    const labels = ["今期", "直近6ヶ月", "直近3ヶ月", "直近1ヶ月", "当地", "一般戦", "SG/G1", "SG・G1"];
+    // 指定期間のブロックを抜き出す
+    const extractBlock = (label) => {
+      const idx = normalized.indexOf(label);
+      if (idx < 0) return null;
+      const after = normalized.slice(idx + label.length);
+      let nextPos = after.length;
+      for (const lb of labels) {
+        const p = after.indexOf(lb);
+        if (p >= 0 && p < nextPos) nextPos = p;
+      }
+      return after.slice(0, nextPos);
+    };
+    // 「今期」は他ラベルの部分文字列でないので特別扱い
+    let block = extractBlock(periodLabel);
+    let vals = block ? pickNums(block) : null;
+    // 指定期間がなければ直近3ヶ月→今期の順でフォールバック
+    if (!vals && periodLabel !== "直近3ヶ月") { const b = extractBlock("直近3ヶ月"); vals = b ? pickNums(b) : null; }
+    if (!vals) { const after = normalized.split("今期")[1] || ""; vals = pickNums(after); }
+    if (vals && result[key].length === 0) result[key] = vals; // 有効な値が取れた時だけ格納（混在テキスト対策）
+  }
+  return result;
+}
+
+// モーター情報をパース（貢献P・2連対率など）
+function parseMotor(text) {
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const result = { kouken: [], motor2: [], motor3: [], exhRank: [] };
+  for (const line of lines) {
+    const cells = line.split(/[\t\s]+/).filter(Boolean);
+    const label = cells[0];
+    if (label === "貢献P") {
+      result.kouken = cells.slice(1).map(parseFloat);
+    } else if (label === "2連対率") {
+      result.motor2 = cells.slice(1).map(s => parseFloat(s.replace("%","")));
+    } else if (label === "3連対率") {
+      result.motor3 = cells.slice(1).map(s => parseFloat(s.replace("%","")));
+    } else if (label === "展示順位") {
+      result.exhRank = cells.slice(1).map(parseFloat);
+    }
+  }
+  return result;
+}
+
+// 選手情報をパース（登録番号・名前・グレード）
+function parsePlayer(text) {
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  const result = { names: ["","","","","",""], grades: ["","","","","",""], regNos: ["","","","","",""] };
+  // グレード行を探す（A1/A2/B1/B2が6個並ぶ行）
+  for (const line of lines) {
+    const cells = line.split(/[\t\s]+/).filter(Boolean);
+    const grades = cells.filter(c => /^(A1|A2|B1|B2)$/.test(c));
+    if (grades.length === 6) {
+      result.grades = grades;
+    }
+    // 登録番号行（4桁数字が6個）
+    const regs = cells.filter(c => /^\d{4}$/.test(c));
+    if (regs.length === 6) {
+      result.regNos = regs;
+    }
+  }
+  // 名前は姓と名が改行で分かれているので、グレード・番号・号艇行以外の日本語を6人分集める
+  const nameParts = [];
+  for (const line of lines) {
+    const cells = line.split(/[\t\s]+/).filter(Boolean);
+    for (const c of cells) {
+      // 日本語のみ（号艇・情報・選手などのラベルを除外）
+      if (/^[一-龯ぁ-んァ-ヶー]+$/.test(c) &&
+          !["号艇","選手","情報"].includes(c) &&
+          !c.includes("号艇")) {
+        nameParts.push(c);
+      }
+    }
+  }
+  // 姓名が2つずつ並ぶ想定で6人分を組み立て
+  if (nameParts.length >= 12) {
+    for (let i = 0; i < 6; i++) {
+      result.names[i] = nameParts[i*2] + nameParts[i*2+1];
+    }
+  } else if (nameParts.length >= 6) {
+    for (let i = 0; i < 6; i++) result.names[i] = nameParts[i] || "";
+  }
+  return result;
+}
+
+// 一括貼り付けテキストをデータ種別ごとに自動分割する
+// 行ごとにアンカー（見出し・特徴的なラベル）を判定し、現在のセクションに振り分ける
+function splitSections(text) {
+  const sec = { player: [], st: [], win: [], kima: [], motor: [], exh: [], odds: [] };
+  const hasOdds = /合成/.test(text); // オッズ特有の「合成」があるときだけオッズ頭行を認識
+  let cur = null;
+  const pre = []; // 最初のアンカー前の行（選手名など）
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cells = line.split(/[\t ]+/).filter(Boolean);
+    const label = cells[0];
+    const numCount = cells.slice(1).filter(c => !isNaN(parseFloat(c))).length;
+
+    // 強アンカー判定（該当したらセクション切替）
+    if (/^平均ST/.test(label) || /^ST順位/.test(label)) cur = "st";
+    else if (label === "1着率") cur = "win";
+    else if ((label === "2連対率" || label === "3連対率") && numCount >= 4) cur = "motor"; // モーターは同一行に数値
+    else if (label === "2連対率" || label === "3連対率") cur = "win";                     // 勝率は見出しのみの行
+    else if (label === "貢献P" || /^モーター/.test(label) || label === "展示順位") cur = "motor";
+    else if (/^決まり手/.test(label) || label === "逃げ" || /^差され/.test(label) || /^捲られ/.test(label)) cur = "kima";
+    else if (/^展示情報/.test(label) || label === "進入" || label === "周回" ||
+             /^(周り足|回り足|まわり足)$/.test(label) || label === "直線" ||
+             (label === "展示" && numCount >= 4) || (label === "ST" && cells.length >= 5)) cur = "exh";
+    else if (hasOdds && /^[1-6]$/.test(label) && cells.length === 2 && isNaN(parseFloat(cells[1]))) cur = "odds";
+    else if (/^合成/.test(label) || /^2単/.test(label)) cur = "odds";
+    else if (cells.filter(c => /^(A1|A2|B1|B2)$/.test(c)).length === 6 ||
+             cells.filter(c => /^\d{4}$/.test(c)).length === 6 || /^号艇/.test(label)) cur = "player";
+
+    if (cur) sec[cur].push(line);
+    else pre.push(line);
+  }
+  // アンカー前の行（姓・名など）は選手セクションの先頭へ
+  if (pre.length) sec.player = [...pre, ...sec.player];
+  const out = {};
+  for (const k in sec) out[k] = sec[k].join("\n");
+  return out;
+}
+
+// 平均ST・ST順位をパース（期間指定可能）
+function parseAvgST(text, period = "3ヶ月") {
+  const wantLabel = {
+    "今期": "今期", "6ヶ月": "直近6ヶ月", "3ヶ月": "直近3ヶ月", "1ヶ月": "直近1ヶ月",
+  }[period] || "直近3ヶ月";
+  const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
+  let avgST = [];
+  let stRank = [];
+  // 「ST順位」というラベルが出たらそれ以降は順位セクション
+  let inRankSection = false;
+  for (const line of lines) {
+    const cells = line.split(/[\t\s]+/).filter(Boolean);
+    if (line.includes("ST順位")) { inRankSection = true; continue; }
+    if (line.includes("平均ST")) { inRankSection = false; continue; }
+
+    const isDataRow = ["今期","直近3ヶ月","直近1ヶ月","直近6ヶ月","当地","初日","最終日","ナイター","F持"].includes(cells[0]);
+    if (!isDataRow) continue;
+
+    const nums = cells.slice(1).map(s => {
+      if (s === "-") return null;
+      return parseFloat(s.replace(/^\./, "0."));
+    });
+    if (nums.filter(n => n !== null).length < 4) continue;
+
+    if (inRankSection) {
+      // ST順位（指定期間を優先、なければ最初の有効データ）
+      if (cells[0] === wantLabel) stRank = nums;
+      else if (stRank.length === 0) stRank = nums;
+    } else {
+      // 平均ST（指定期間を優先）
+      if (cells[0] === wantLabel) avgST = nums;
+      else if (avgST.length === 0) avgST = nums;
+    }
+  }
+  return { avgST, stRank };
+}
+
+// 決まり手をパース（直近1年優先、なければ直近6ヶ月）
+function parseKimarite(text) {
+  const result = {
+    nige: null,
+    kimari: [null, null, null, null, null, null],
+    makuriRate: [null, null, null, null, null, null],
+    sashiRate: [null, null, null, null, null, null],
+    makurizashiRate: [null, null, null, null, null, null], // 各艇のまくり差し率
+    sasare1: null,
+    makurare1: null,
+    makurizashisare1: null, // 1号艇の捲られ差率
+  };
+  // 直近1年を優先、なければ直近6ヶ月
+  let section = "";
+  if (text.includes("直近1年")) {
+    section = text.split("直近1年")[1];
+  } else if (text.includes("直近6ヶ月")) {
+    section = text.split("直近6ヶ月")[1].split("直近1年")[0];
+  } else {
+    section = text;
+  }
+
+  const lines = section.split("\n").map(l => l.trim()).filter(Boolean);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // 逃げ率（1号艇）：「逃げ」を含む行（逃し含むがラベル行）の次行の最初の数字
+    if (line.includes("逃げ")) {
+      // 同じ行に数字があるか、次の行を見る
+      let nums = line.match(/([\d.]+)%/g);
+      if (!nums || nums.length === 0) nums = (lines[i+1] || "").match(/([\d.]+)%/g);
+      if (nums && nums.length > 0) result.nige = parseFloat(nums[0]);
+    }
+
+    // 攻め系の行（ラベル行）の次の行が数値
+    const isSashiLabel = line.includes("差され") && line.includes("差し") && !line.includes("捲");
+    const isMakuriLabel = line.includes("捲られ") && line.includes("捲り") && !line.includes("捲り差し") && !line.includes("捲られ差");
+    const isMakurizashiLabel = (line.includes("捲られ差") || line.includes("捲り差し"));
+
+    if (isSashiLabel || isMakuriLabel || isMakurizashiLabel) {
+      const nums = (lines[i+1] || "").match(/([\d.]+)%/g);
+      if (!nums) continue;
+      const vals = nums.map(n => parseFloat(n));
+      // 1列目=1号艇のやられ率、2列目以降=2〜6号艇の決め率
+      // 攻め合計（kimari）は各艇の決め率（2列目以降）を加算
+      // vals[1]=2号艇, vals[2]=3号艇 ... vals[5]=6号艇の決め率
+      for (let lane = 2; lane <= 6; lane++) {
+        const v = vals[lane - 1];
+        if (v !== undefined) result.kimari[lane - 1] = (result.kimari[lane - 1] || 0) + v;
+      }
+      if (isSashiLabel) {
+        result.sasare1 = vals[0]; // 1号艇の差され率
+        for (let lane = 2; lane <= 6; lane++) {
+          if (vals[lane - 1] !== undefined) result.sashiRate[lane - 1] = vals[lane - 1];
+        }
+      }
+      if (isMakuriLabel) {
+        result.makurare1 = vals[0]; // 1号艇の捲られ率
+        for (let lane = 2; lane <= 6; lane++) {
+          if (vals[lane - 1] !== undefined) result.makuriRate[lane - 1] = vals[lane - 1];
+        }
+      }
+      if (isMakurizashiLabel) {
+        result.makurizashisare1 = vals[0]; // 1号艇の捲られ差率
+        for (let lane = 2; lane <= 6; lane++) {
+          if (vals[lane - 1] !== undefined) result.makurizashiRate[lane - 1] = vals[lane - 1];
+        }
+      }
+    }
+  }
+  return result;
+}
+
+const defaultBoats = Array.from({ length: 6 }, (_, i) => ({
+  lane: i + 1, name: "", grade: "A1", gender: "M", lap1: "", exhibition: "", mawari: "", chokusen: "", st: "", isF: false, sumDiff: null,
+  winRate: null, place2: null, place3: null, avgST: null, stRank: null, nigeRate: null, kimariRate: null, makuriRate: null, sashiRate: null, makurizashiRate: null,
+  motorKouken: null, motor2: null, sasare1: null, makurare1: null, makurizashisare1: null
+}));
+
+function App() {
+  const [venue, setVenue] = useState("00");
+  const [windDir, setWindDir] = useState("無風");
+  const [windSpd, setWindSpd] = useState("");
+  const [tideLevel, setTideLevel] = useState("");   // 潮位(cm)
+  const [tideType, setTideType] = useState("");     // 潮の種類（補助）
+  const [tideFlow, setTideFlow] = useState("");     // 潮の流れ（追い潮/向かい潮）
+  const [tideState, setTideState] = useState("");   // 潮の状態（干潮/満潮）福岡用
+  const [dataPeriod, setDataPeriod] = useState("3ヶ月"); // データ期間（今期/6ヶ月/3ヶ月/1ヶ月）
+  const [orderSelected, setOrderSelected] = useState([]);
+  const [boats, setBoats] = useState(defaultBoats);
+  const [result, setResult] = useState(null);
+  const [raceDate, setRaceDate] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  });
+  const [raceNo, setRaceNo] = useState("1");
+  const [raceGrade, setRaceGrade] = useState("一般");
+  const [editBuys, setEditBuys] = useState([]);
+  const [newBuy, setNewBuy] = useState("");
+  const [investAmount, setInvestAmount] = useState("");
+  const [buyMode, setBuyMode] = useState("auto"); // auto | formation
+  const [oddsTab, setOddsTab] = useState("本命"); // 本命 | 中穴 | 大穴
+  const [oddsInvest, setOddsInvest] = useState(""); // オッズ別買い目の投資額
+  const [verifyList, setVerifyList] = useState([]);   // 検証記録
+  const [showVerify, setShowVerify] = useState(false);
+  const [vDrafts, setVDrafts] = useState({});          // 着順入力の下書き
+  const [persistOK, setPersistOK] = useState(null);    // 保存が本当に効いているか
+  const [backupText, setBackupText] = useState("");    // バックアップ文字列
+  const [showBackup, setShowBackup] = useState(false);
+  const memStore = useRef({});                         // storage不可時のメモリ退避
+  const [formA, setFormA] = useState([]); // 1着候補
+  const [formB, setFormB] = useState([]); // 2着候補
+  const [formC, setFormC] = useState([]); // 3着候補
+  const [toast, setToast] = useState("");
+  const [pasteTab, setPasteTab] = useState("all");
+  const [pastePlayer, setPastePlayer] = useState("");
+  const [pasteExh, setPasteExh] = useState("");
+  const [pasteWin, setPasteWin] = useState("");
+  const [pasteST, setPasteST] = useState("");
+  const [pasteKima, setPasteKima] = useState("");
+  const [pasteMotor, setPasteMotor] = useState("");
+  const [pasteAll, setPasteAll] = useState("");
+  const [pasteOdds, setPasteOdds] = useState("");
+  const [oddsData, setOddsData] = useState(null); // {"1-2-3": 21.0, ...}
+  const [showPaste, setShowPaste] = useState(true);
+  const inputRefs = useRef([]);
+
+  // 各データを個別に反映（既存のboatsを保持しながら上書き）
+  const applyPlayer = () => {
+    if (!pastePlayer.trim()) { showToast("⚠️ 選手情報が空です"); return; }
+    const p = parsePlayer(pastePlayer);
+    setBoats(prev => prev.map((b, i) => ({
+      ...b,
+      name: p.names[i] || b.name,
+      grade: /^(A1|A2|B1|B2)$/.test(p.grades[i]) ? p.grades[i] : b.grade,
+    })));
+    setResult(null);
+    showToast("✅ 選手情報を反映しました");
+  };
+
+  const applyExh = () => {
+    if (!pasteExh.trim()) { showToast("⚠️ 展示データが空です"); return; }
+    const exh = parseExhibition(pasteExh);
+    // 並び順：手動入力があればそれ、なければ枠なり(1-6)
+    // データのi番目は「進入i番目の艇」= order[i]号艇 に対応
+    const order = orderSelected.length === 6 ? orderSelected : [1, 2, 3, 4, 5, 6];
+    setBoats(prev => prev.map((b) => {
+      // この艇(b.lane)が進入で何番目だったか
+      const idx = order.indexOf(b.lane);
+      if (idx === -1) return b;
+      const nb = { ...b };
+      if (exh.exhibition[idx] !== undefined && !isNaN(exh.exhibition[idx])) nb.exhibition = String(exh.exhibition[idx]);
+      if (exh.lap1[idx] !== undefined && !isNaN(exh.lap1[idx])) nb.lap1 = String(exh.lap1[idx]);
+      if (exh.mawari && exh.mawari[idx] !== undefined && !isNaN(exh.mawari[idx])) nb.mawari = String(exh.mawari[idx]);
+      if (exh.chokusen && exh.chokusen[idx] !== undefined && !isNaN(exh.chokusen[idx])) nb.chokusen = String(exh.chokusen[idx]);
+      if (exh.stRaw && exh.stRaw[idx] !== undefined) {
+        const raw = exh.stRaw[idx];
+        if (/^F/i.test(raw)) { nb.isF = true; nb.st = raw.replace(/^F/i, ""); }
+        else { nb.isF = false; nb.st = raw; }
+      }
+      return nb;
+    }));
+    setResult(null);
+    showToast(orderSelected.length === 6
+      ? "✅ 展示情報を反映（並び順を適用）"
+      : "✅ 展示情報を反映（枠なり）");
+  };
+
+  const applyWin = () => {
+    if (!pasteWin.trim()) { showToast("⚠️ 勝率データが空です"); return; }
+    const win = parseWinRate(pasteWin, dataPeriod);
+    setBoats(prev => prev.map((b, i) => ({
+      ...b,
+      winRate: win.win[i] ?? null,
+      place2: win.place2[i] ?? null,
+      place3: win.place3[i] ?? null,
+    })));
+    setResult(null);
+    showToast(`✅ 勝率データを反映しました（${dataPeriod}）`);
+  };
+
+  const applyST = () => {
+    if (!pasteST.trim()) { showToast("⚠️ 平均STが空です"); return; }
+    const { avgST, stRank } = parseAvgST(pasteST, dataPeriod);
+    setBoats(prev => prev.map((b, i) => ({
+      ...b,
+      avgST: avgST[i] ?? null,
+      stRank: stRank[i] ?? null,
+    })));
+    setResult(null);
+    showToast(stRank.length ? `✅ 平均ST・ST順位を反映（${dataPeriod}）` : "✅ 平均STを反映");
+  };
+
+  // 期間変更時：貼り付け済みの勝率・平均STを選択期間で再反映
+  const changePeriod = (newPeriod) => {
+    setDataPeriod(newPeriod);
+    let nextBoats = boats;
+    if (pasteWin.trim()) {
+      const win = parseWinRate(pasteWin, newPeriod);
+      nextBoats = nextBoats.map((b, i) => ({ ...b, winRate: win.win[i] ?? b.winRate, place2: win.place2[i] ?? b.place2, place3: win.place3[i] ?? b.place3 }));
+    }
+    if (pasteST.trim()) {
+      const { avgST, stRank } = parseAvgST(pasteST, newPeriod);
+      nextBoats = nextBoats.map((b, i) => ({ ...b, avgST: avgST[i] ?? b.avgST, stRank: stRank[i] ?? b.stRank }));
+    }
+    setBoats(nextBoats);
+    // 既に予想を表示中なら、新しい期間のデータで即再計算
+    if (result) {
+      analyze(nextBoats);
+    } else {
+      setResult(null);
+    }
+    showToast(`📅 ${newPeriod}のデータに切り替えました`);
+  };
+
+  const applyKima = () => {
+    if (!pasteKima.trim()) { showToast("⚠️ 決まり手が空です"); return; }
+    const km = parseKimarite(pasteKima);
+    setBoats(prev => prev.map((b, i) => ({
+      ...b,
+      nigeRate: i === 0 ? km.nige : null,
+      kimariRate: i > 0 ? km.kimari[i] : null,
+      makuriRate: km.makuriRate[i] ?? null,
+      sashiRate: km.sashiRate[i] ?? null,
+      makurizashiRate: km.makurizashiRate[i] ?? null,
+      sasare1: i === 0 ? km.sasare1 : null,
+      makurare1: i === 0 ? km.makurare1 : null,
+      makurizashisare1: i === 0 ? km.makurizashisare1 : null,
+    })));
+    setResult(null);
+    showToast("✅ 決まり手を反映しました");
+  };
+
+  const applyMotor = () => {
+    if (!pasteMotor.trim()) { showToast("⚠️ モーター情報が空です"); return; }
+    const m = parseMotor(pasteMotor);
+    setBoats(prev => prev.map((b, i) => ({
+      ...b,
+      motorKouken: m.kouken[i] ?? null,
+      motor2: m.motor2[i] ?? null,
+    })));
+    setResult(null);
+    showToast("✅ モーター情報を反映しました");
+  };
+
+  const applyOdds = () => {
+    if (!pasteOdds.trim()) { showToast("⚠️ オッズが空です"); return; }
+    const od = parseOdds(pasteOdds);
+    const n = Object.keys(od).length;
+    if (n === 0) { showToast("⚠️ オッズを読み取れませんでした"); return; }
+    setOddsData(od);
+    setResult(null);
+    showToast(`✅ オッズを反映しました（${n}点）`);
+  };
+
+  // 一括貼り付け：全データをまとめて貼ると自動判別して反映
+  const applyAll = () => {
+    if (!pasteAll.trim()) { showToast("⚠️ データが空です"); return; }
+    const sec = splitSections(pasteAll);
+    // 各セクションをパース＆検証
+    const p = sec.player ? parsePlayer(sec.player) : null;
+    const okPlayer = p && (p.names.filter(Boolean).length >= 4 || p.grades.filter(g => /^(A1|A2|B1|B2)$/.test(g)).length === 6);
+    const w = sec.win ? parseWinRate(sec.win, dataPeriod) : null;
+    const okWin = w && w.win.length === 6;
+    const s = sec.st ? parseAvgST(sec.st, dataPeriod) : null;
+    const okST = s && s.avgST.filter(v => v !== null && !isNaN(v)).length >= 4;
+    const km = sec.kima ? parseKimarite(sec.kima) : null;
+    const okKima = km && (km.nige !== null || km.sashiRate.some(v => v !== null) || km.makuriRate.some(v => v !== null));
+    const m = sec.motor ? parseMotor(sec.motor) : null;
+    const okMotor = m && m.kouken.filter(v => !isNaN(v)).length >= 4;
+    const ex = sec.exh ? parseExhibition(sec.exh) : null;
+    const okExh = ex && (ex.exhibition.filter(v => !isNaN(v)).length >= 4 || ex.lap1.filter(v => !isNaN(v)).length >= 4);
+    const od = sec.odds ? parseOdds(sec.odds) : null;
+    const okOdds = od && Object.keys(od).length >= 20;
+
+    const order = orderSelected.length === 6 ? orderSelected : [1, 2, 3, 4, 5, 6];
+    setBoats(prev => prev.map((b, i) => {
+      const nb = { ...b };
+      if (okPlayer) {
+        nb.name = p.names[i] || nb.name;
+        if (/^(A1|A2|B1|B2)$/.test(p.grades[i])) nb.grade = p.grades[i];
+      }
+      if (okWin) { nb.winRate = w.win[i] ?? null; nb.place2 = w.place2[i] ?? null; nb.place3 = w.place3[i] ?? null; }
+      if (okST) { nb.avgST = s.avgST[i] ?? null; nb.stRank = s.stRank[i] ?? null; }
+      if (okKima) {
+        nb.nigeRate = i === 0 ? km.nige : null;
+        nb.kimariRate = i > 0 ? km.kimari[i] : null;
+        nb.makuriRate = km.makuriRate[i] ?? null;
+        nb.sashiRate = km.sashiRate[i] ?? null;
+        nb.makurizashiRate = km.makurizashiRate[i] ?? null;
+        nb.sasare1 = i === 0 ? km.sasare1 : null;
+        nb.makurare1 = i === 0 ? km.makurare1 : null;
+        nb.makurizashisare1 = i === 0 ? km.makurizashisare1 : null;
+      }
+      if (okMotor) { nb.motorKouken = m.kouken[i] ?? null; nb.motor2 = m.motor2[i] ?? null; }
+      if (okExh) {
+        const idx = order.indexOf(b.lane);
+        if (idx !== -1) {
+          if (ex.exhibition[idx] !== undefined && !isNaN(ex.exhibition[idx])) nb.exhibition = String(ex.exhibition[idx]);
+          if (ex.lap1[idx] !== undefined && !isNaN(ex.lap1[idx])) nb.lap1 = String(ex.lap1[idx]);
+          if (ex.mawari && ex.mawari[idx] !== undefined && !isNaN(ex.mawari[idx])) nb.mawari = String(ex.mawari[idx]);
+          if (ex.chokusen && ex.chokusen[idx] !== undefined && !isNaN(ex.chokusen[idx])) nb.chokusen = String(ex.chokusen[idx]);
+          if (ex.stRaw && ex.stRaw[idx] !== undefined) {
+            const raw = ex.stRaw[idx];
+            if (/^F/i.test(raw)) { nb.isF = true; nb.st = raw.replace(/^F/i, ""); }
+            else { nb.isF = false; nb.st = raw; }
+          }
+        }
+      }
+      return nb;
+    }));
+    if (okOdds) setOddsData(od);
+    // 個別タブにも流し込む（期間切替や個別の再反映が効くように）
+    const applied = [];
+    if (okPlayer) { applied.push("選手"); setPastePlayer(sec.player); }
+    if (okWin) { applied.push("勝率"); setPasteWin(sec.win); }
+    if (okST) { applied.push("平均ST"); setPasteST(sec.st); }
+    if (okKima) { applied.push("決まり手"); setPasteKima(sec.kima); }
+    if (okMotor) { applied.push("モーター"); setPasteMotor(sec.motor); }
+    if (okExh) { applied.push("展示"); setPasteExh(sec.exh); }
+    if (okOdds) { applied.push(`オッズ${Object.keys(od).length}点`); setPasteOdds(sec.odds); }
+    setResult(null);
+    if (applied.length === 0) showToast("⚠️ 認識できるデータが見つかりませんでした");
+    else showToast(`✅ 一括反映: ${applied.join("・")}`);
+  };
+
+  const showToast = (m) => { setToast(m); setTimeout(() => setToast(""), 3000); };
+
+  // ===== 検証モード（評価の答え合わせ） =====
+  const vStorage = {
+    // ローカル保存（localStorage）。失敗時のみメモリ退避
+    async set(k, v) {
+      try { localStorage.setItem(k, v); return true; } catch {}
+      memStore.current[k] = v;
+      return false;
+    },
+    async list(p) {
+      const keys = [];
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const kk = localStorage.key(i);
+          if (kk && kk.startsWith(p)) keys.push(kk);
+        }
+      } catch {}
+      const mem = Object.keys(memStore.current).filter(k => k.startsWith(p));
+      return [...new Set([...keys, ...mem])];
+    },
+    async get(k) {
+      try { const v = localStorage.getItem(k); if (v !== null) return v; } catch {}
+      return memStore.current[k];
+    },
+    async del(k) { try { localStorage.removeItem(k); } catch {} delete memStore.current[k]; },
+  };
+
+  // 起動時に検証記録をロード
+  useEffect(() => {
+    let cancelled = false;
+    const loadOnce = async () => {
+      const keys = await vStorage.list("verify:");
+      const items = [];
+      for (const k of keys) {
+        try { const v = await vStorage.get(k); if (v) items.push(JSON.parse(v)); } catch {}
+      }
+      items.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+      return items;
+    };
+    (async () => {
+      // storageの準備が遅れる環境があるため、少し待ちながら3回試す
+      for (const delay of [0, 700, 2000]) {
+        if (delay) await new Promise(r => setTimeout(r, delay));
+        if (cancelled) return;
+        try {
+          const items = await loadOnce();
+          if (items.length) {
+            setVerifyList(prev => prev.length ? prev : items);
+            setPersistOK(true);
+            return;
+          }
+        } catch {}
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  // 今の予想スナップショットを記録
+  const recordVerify = async () => {
+    if (!result) return;
+    let tabs = null, skip = null;
+    if (oddsData) {
+      const groups = genBuysByOdds(result.ranked, oddsData, result.prediction);
+      const sliceN = t => t === "本命" ? 10 : 6;
+      const tm = { "本命": groups.honmei, "中穴": groups.chuuana, "大穴": groups.ooana };
+      tabs = {};
+      ["本命","中穴","大穴"].forEach(t => {
+        tabs[t] = (tm[t] || []).slice(0, sliceN(t)).map(x => ({ key: x.key, odds: x.odds, ev: +x.ev.toFixed(2) }));
+      });
+      skip = !["本命","中穴","大穴"].some(t => tabs[t].some(x => x.ev >= 1.0));
+    }
+    const rec = {
+      id: `verify:${Date.now()}`, savedAt: Date.now(), date: raceDate,
+      venue: venue !== "00" ? (VENUE_IN_RATE[venue]?.name || venue) : "未選択",
+      raceNo,
+      topLane: result.ranked[0].lane,
+      topP: +((result.rates?.[0]?.win ?? 0).toFixed(1)),
+      skip, tabs, result: null,
+    };
+    const ok = await vStorage.set(rec.id, JSON.stringify(rec));
+    setPersistOK(ok);
+    setVerifyList(prev => [rec, ...prev]);
+    setShowVerify(true);
+    showToast(ok ? "📝 検証に記録しました。レース後に着順を入力してください"
+                 : "📝 記録しました（⚠️この環境は自動保存が効かないかも。バックアップ推奨）");
+  };
+
+  // 着順を確定
+  const resolveVerify = async (id) => {
+    const raw = (vDrafts[id] || "").replace(/[^1-6]/g, "");
+    if (raw.length < 3 || new Set(raw.slice(0, 3)).size < 3) { showToast("⚠️ 着順を3桁で入力（例: 132）"); return; }
+    const resStr = `${raw[0]}-${raw[1]}-${raw[2]}`;
+    const rec = verifyList.find(r => r.id === id);
+    if (!rec) return;
+    const upd = { ...rec, result: resStr };
+    await vStorage.set(id, JSON.stringify(upd));
+    setVerifyList(prev => prev.map(r => r.id === id ? upd : r));
+  };
+
+  const deleteVerify = async (id) => {
+    await vStorage.del(id);
+    setVerifyList(prev => prev.filter(r => r.id !== id));
+  };
+
+  // バックアップ書き出し／復元（自動保存が効かない環境向けの保険）
+  const exportBackup = () => {
+    if (!verifyList.length) { showToast("⚠️ 記録がありません"); return; }
+    const txt = JSON.stringify(verifyList);
+    setBackupText(txt);
+    try {
+      navigator.clipboard?.writeText(txt).then(
+        () => showToast("📋 コピーしました。メモ帳などに貼って保存してください"),
+        () => showToast("📋 下の欄を長押しでコピーしてください")
+      );
+    } catch { showToast("📋 下の欄を長押しでコピーしてください"); }
+  };
+  const importBackup = async () => {
+    try {
+      const arr = JSON.parse(backupText.trim());
+      if (!Array.isArray(arr)) throw 0;
+      const valid = arr.filter(r => r && r.id && r.savedAt);
+      const ids = new Set(verifyList.map(x => x.id));
+      const news = valid.filter(r => !ids.has(r.id));
+      for (const r of valid) { await vStorage.set(r.id, JSON.stringify(r)); }
+      const merged = [...verifyList, ...news].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+      setVerifyList(merged);
+      showToast(`✅ ${news.length}件を復元しました（重複は除外）`);
+    } catch { showToast("⚠️ 復元できませんでした。書き出した文字列をそのまま貼ってください"); }
+  };
+
+  const boatsWithSum = calcSumDiff(boats, venue);
+  const sumColor = v => v === null ? "#6b8ab8" : v > 0 ? "#00ff88" : "#ff6b6b";
+  const sumLabel = v => v === null ? "-" : v > 0 ? `+${v}` : `${v}`;
+
+  const updateBoat = (i, key, val) => {
+    setBoats(prev => prev.map((b, idx) => idx === i ? { ...b, [key]: val } : b));
+    setResult(null);
+  };
+
+  const handleKeyDown = (e, bi, fi) => {
+    if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      if (fi < 2) inputRefs.current[bi * 3 + fi + 1]?.focus();
+      else if (bi < 5) inputRefs.current[(bi + 1) * 3]?.focus();
+    }
+  };
+
+  const allFilled = boats.every(b => b.lap1 !== "" && b.exhibition !== "");
+  const exhibitOrder = orderSelected.length === 6 ? orderSelected : null;
+
+  const tapLane = (lane) => {
+    if (orderSelected.includes(lane)) return;
+    const next = [...orderSelected, lane];
+    setOrderSelected(next);
+    setResult(null);
+  };
+
+  const resetOrder = () => { setOrderSelected([]); setResult(null); };
+
+  const analyze = (boatsArg) => {
+    const srcBoats = Array.isArray(boatsArg) ? boatsArg : boats;
+    const withSum = calcSumDiff(srcBoats, venue);
+    const scored = scoreBoats(withSum, venue, windDir, windSpd, exhibitOrder, raceGrade, { tideLevel, tideType, tideFlow, tideState, windDir, windSpd, raceNo });
+    const pred = getPrediction(scored);
+    const mikokuri = getMikokuri(scored);
+    const rates = calcRates(scored);
+
+    // 決まり手の噛み合い判定（1号艇のやられ率 × 他艇の決め率）
+    const boat1 = srcBoats.find(b => b.lane === 1);
+    const kamiai = [];
+    if (boat1) {
+      const sasare = boat1.sasare1;     // 1号艇の差され率
+      const makurare = boat1.makurare1; // 1号艇の捲られ率
+      srcBoats.forEach(b => {
+        if (b.lane === 1) return;
+        const trait = VENUE_TRAIT[venue] || { sashi: 0, makuri: 0 };
+        // 差しの噛み合い：1号艇の差され率が高い＋この艇の差し率が高い
+        if (sasare !== null && sasare >= 10 && b.sashiRate !== null && b.sashiRate >= 8) {
+          kamiai.push({ lane: b.lane, type: "差し", boat1Rate: sasare, boatRate: b.sashiRate, traitBoost: trait.sashi >= 2 });
+        }
+        // 捲りの噛み合い：1号艇の捲られ率が高い＋この艇の捲り率が高い
+        if (makurare !== null && makurare >= 10 && b.makuriRate !== null && b.makuriRate >= 8) {
+          kamiai.push({ lane: b.lane, type: "捲り", boat1Rate: makurare, boatRate: b.makuriRate, traitBoost: trait.makuri >= 2 });
+        }
+      });
+    }
+
+    // 万舟妙味判定
+    let manshu = null;
+    const trait = VENUE_TRAIT[venue];
+    if (trait && trait.in >= 2 && venue !== "00") {
+      const b1 = scored.find(b => b.lane === 1);
+      const rank1 = scored.findIndex(b => b.lane === 1) + 1;
+      const topScore = scored[0].score;
+      if (b1 && (rank1 >= 2 || (topScore - b1.score) > 5)) {
+        const reasons = [];
+        if (rank1 >= 3) reasons.push(`1号艇が総合${rank1}位と不振`);
+        else if (rank1 === 2) reasons.push("1号艇が2番手評価");
+        if (b1.isF) reasons.push("1号艇がF持ち");
+        if (b1.exhibition && scored.some(b => b.lane !== 1 && parseFloat(b.exhibition) < parseFloat(b1.exhibition) - 0.1)) {
+          reasons.push("1号艇の展示が見劣り");
+        }
+        manshu = {
+          venueName: VENUE_IN_RATE[venue].name,
+          inRate: VENUE_IN_RATE[venue].rate,
+          rank1,
+          reasons: reasons.length ? reasons : ["1号艇に不安要素あり"],
+          topLane: scored[0].lane,
+        };
+      }
+    }
+    const formation = detectFormation(srcBoats, exhibitOrder);
+    setResult({ ranked: scored, prediction: pred, mikokuri, rates, manshu, kamiai, formation });
+    setEditBuys(pred ? [...pred.buys] : []);
+    setInvestAmount(pred ? String(pred.buys.length * 100) : "");
+  };
+
+  // フォーメーションから買い目生成
+  const buildFormation = (a, b, c) => {
+    const buys = [];
+    a.forEach(x => b.forEach(y => c.forEach(z => {
+      if (x !== y && y !== z && x !== z) buys.push(`${x}-${y}-${z}`);
+    })));
+    return [...new Set(buys)];
+  };
+
+  const applyFormation = () => {
+    const buys = buildFormation(formA, formB, formC);
+    setEditBuys(buys);
+    setInvestAmount(String(buys.length * 100));
+  };
+
+  const toggleForm = (setter, list, lane) => {
+    setter(list.includes(lane) ? list.filter(l => l !== lane) : [...list, lane].sort());
+  };
+
+  const reset = () => {
+    setBoats(defaultBoats);
+    setResult(null);
+    setOrderSelected([]);
+    setEditBuys([]);
+    setFormA([]); setFormB([]); setFormC([]); setBuyMode("auto");
+    setTideLevel(""); setTideType(""); setTideFlow(""); setTideState("");
+    setNewBuy("");
+    setInvestAmount("");
+    setPastePlayer("");
+    setPasteExh("");
+    setPasteWin("");
+    setPasteMotor("");
+    setPasteST("");
+    setPasteKima("");
+    setPasteAll("");
+    setPasteOdds("");
+    setOddsData(null);
+    setOddsInvest("");
+    setTimeout(() => inputRefs.current[0]?.focus(), 100);
+  };
+
+  const maxScore = result ? Math.max(...result.ranked.map(b => b.score)) : 1;
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#060e1e", color: "#e8f0fe", fontFamily: "'Segoe UI',sans-serif" }}>
+      <div style={{ background: "linear-gradient(135deg,#0a1628,#0d2247)", borderBottom: "1px solid #1a3a6b", padding: "14px 16px" }}>
+        <div style={{ fontSize: 10, letterSpacing: 4, color: "#00c6ff", textTransform: "uppercase" }}>Boaters Analysis</div>
+        <div style={{ fontSize: 20, fontWeight: 700, marginTop: 2 }}>競艇予想アナライザー</div>
+        <div style={{ fontSize: 11, color: "#6b8ab8" }}>SUM理論 × インコース × グレード × ST</div>
+      </div>
+
+      {/* トースト */}
+      {toast && (
+        <div style={{ position: "fixed", top: 16, left: "50%", transform: "translateX(-50%)", zIndex: 1000, background: "#0d2a50", border: "1px solid #1a4a8b", borderRadius: 10, padding: "12px 20px", fontSize: 13, color: "#e8f0fe", boxShadow: "0 4px 20px rgba(0,0,0,0.5)", maxWidth: "90%", textAlign: "center" }}>
+          {toast}
+        </div>
+      )}
+
+      <div style={{ padding: "16px", maxWidth: 560, margin: "0 auto" }}>
+
+        {/* 貼り付けエリア */}
+        <div style={{ marginBottom: 14, background: "#0a1628", border: "1px solid #1a4a8b", borderRadius: 10, padding: "12px 14px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: showPaste ? 12 : 0 }}>
+            <span style={{ fontSize: 12, color: "#00c6ff", fontWeight: 700 }}>📋 ボートレース日和から貼り付け</span>
+            <button onClick={() => setShowPaste(!showPaste)} style={{ fontSize: 11, padding: "3px 8px", background: "#0a2040", border: "1px solid #1a3a6b", borderRadius: 5, color: "#6b8ab8", cursor: "pointer" }}>
+              {showPaste ? "閉じる" : "開く"}
+            </button>
+          </div>
+          {showPaste && (
+            <>
+              {/* サブタブ */}
+              <div style={{ display: "flex", gap: 4, marginBottom: 10 }}>
+                {[
+                  { id: "all", label: "一括" },
+                  { id: "player", label: "選手" },
+                  { id: "st", label: "平均ST" },
+                  { id: "win", label: "勝率" },
+                  { id: "kima", label: "決まり手" },
+                  { id: "motor", label: "モータ" },
+                  { id: "exh", label: "展示" },
+                  { id: "odds", label: "オッズ" },
+                ].map(t => {
+                  const filled = (t.id === "all" && pasteAll.trim() !== "") ||
+                                 (t.id === "player" && boats.some(b => b.name)) ||
+                                 (t.id === "exh" && boats.some(b => b.exhibition)) ||
+                                 (t.id === "win" && boats.some(b => b.winRate !== null)) ||
+                                 (t.id === "motor" && boats.some(b => b.motorKouken !== null)) ||
+                                 (t.id === "st" && boats.some(b => b.avgST !== null || b.stRank !== null)) ||
+                                 (t.id === "odds" && oddsData !== null) ||
+                                 (t.id === "kima" && boats.some(b => b.nigeRate !== null || b.kimariRate !== null));
+                  return (
+                    <button key={t.id} onClick={() => setPasteTab(t.id)} style={{
+                      flex: 1, padding: "8px 2px", borderRadius: 6, cursor: "pointer", fontSize: 11,
+                      background: pasteTab === t.id ? "#0072ff" : "#060e1e",
+                      color: pasteTab === t.id ? "#fff" : "#6b8ab8",
+                      border: `1px solid ${pasteTab === t.id ? "#0072ff" : "#1a3a6b"}`,
+                      fontWeight: pasteTab === t.id ? 700 : 400, position: "relative"
+                    }}>
+                      {t.label}
+                      {filled && <span style={{ position: "absolute", top: 2, right: 4, width: 6, height: 6, borderRadius: "50%", background: "#00ff88" }} />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {pasteTab === "all" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>全データまとめて貼り付け（自動判別）</div>
+                  <div style={{ fontSize: 10, color: "#ffaa00", marginBottom: 6, lineHeight: 1.6 }}>
+                    選手・勝率・平均ST・決まり手・モーター・展示・オッズを、コピーするたびにここへ続けて貼ってOK。最後に1回「一括反映」を押すだけ。選手情報は最初に貼るのがおすすめ。
+                  </div>
+                  <textarea value={pasteAll} onChange={e => setPasteAll(e.target.value)} placeholder="各ページでコピー → ここに続けて貼り付け（順不同・全部でなくてもOK）"
+                    style={{ ...taStyle, height: 140 }} />
+                  <button onClick={applyAll} style={applyBtn}>⚡ 一括反映</button>
+                </>
+              )}
+              {pasteTab === "player" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>選手情報（番号・名前・グレード）</div>
+                  <textarea value={pastePlayer} onChange={e => setPastePlayer(e.target.value)} placeholder="選手情報をコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyPlayer} style={applyBtn}>📥 選手情報を反映</button>
+                </>
+              )}
+              {pasteTab === "exh" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>展示情報（展示・周回・ST）</div>
+                  <div style={{ fontSize: 10, color: "#ffaa00", marginBottom: 6, lineHeight: 1.5 }}>
+                    ⚠️ 進入が枠なりでない時は、先に上の「展示並び順」を進入順にタップしてから反映してください（{orderSelected.length === 6 ? "並び順入力済み✓" : "現在：枠なり"}）
+                  </div>
+                  <textarea value={pasteExh} onChange={e => setPasteExh(e.target.value)} placeholder="展示情報をコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyExh} style={applyBtn}>📥 展示を反映</button>
+                </>
+              )}
+              {pasteTab === "odds" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>3連単オッズ（レース5分前くらいを推奨）</div>
+                  <div style={{ fontSize: 10, color: "#ffaa00", marginBottom: 6, lineHeight: 1.5 }}>
+                    ⚠️ ボートレース日和の3連単オッズ表を全頭分まとめてコピー（120点フルが理想）。買い目の期待値計算と払戻・資金配分に使います。
+                  </div>
+                  <textarea value={pasteOdds} onChange={e => setPasteOdds(e.target.value)} placeholder="3連単オッズをコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyOdds} style={applyBtn}>📥 オッズを反映{oddsData ? `（${Object.keys(oddsData).length}点 反映済）` : ""}</button>
+                </>
+              )}
+              {pasteTab === "win" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>勝率（1着率・2連対率・3連対率）※全期間まとめて貼り付けOK</div>
+                  <textarea value={pasteWin} onChange={e => setPasteWin(e.target.value)} placeholder="勝率データをコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyWin} style={applyBtn}>📥 勝率を反映</button>
+                </>
+              )}
+              {pasteTab === "motor" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>モーター情報（貢献P・連対率・展示順位）</div>
+                  <textarea value={pasteMotor} onChange={e => setPasteMotor(e.target.value)} placeholder="モーター情報をコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyMotor} style={applyBtn}>📥 モーターを反映</button>
+                </>
+              )}
+              {pasteTab === "st" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>平均ST＋ST順位（両方／全期間まとめて貼り付けOK）</div>
+                  <textarea value={pasteST} onChange={e => setPasteST(e.target.value)} placeholder="平均STをコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyST} style={applyBtn}>📥 平均STを反映</button>
+                </>
+              )}
+              {pasteTab === "kima" && (
+                <>
+                  <div style={{ fontSize: 11, color: "#6b8ab8", marginBottom: 4 }}>決まり手（逃げ・差し・捲りなど）</div>
+                  <textarea value={pasteKima} onChange={e => setPasteKima(e.target.value)} placeholder="決まり手をコピーして貼り付け"
+                    style={taStyle} />
+                  <button onClick={applyKima} style={applyBtn}>📥 決まり手を反映</button>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* 日付・レース番号 */}
+        <div style={{ marginBottom: 10, background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 10, padding: "10px 14px", display: "flex", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>日付</span>
+          <input type="date" value={raceDate} onChange={e => setRaceDate(e.target.value)}
+            style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 8px", fontSize: 13, outline: "none" }} />
+          <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>R</span>
+          <select value={raceNo} onChange={e => setRaceNo(e.target.value)}
+            style={{ width: 56, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 4px", fontSize: 13, outline: "none" }}>
+            {Array.from({length:12},(_,i)=>i+1).map(n => <option key={n} value={n}>{n}R</option>)}
+          </select>
+          <select value={raceGrade} onChange={e => {
+              const v = e.target.value;
+              setRaceGrade(v);
+              if (v === "女子戦") setBoats(prev => prev.map(b => ({ ...b, gender: "F" })));
+              setResult(null);
+            }}
+            style={{ width: 70, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 4px", fontSize: 13, outline: "none" }}>
+            {["一般","G3","G2","G1","SG","女子戦"].map(g => <option key={g} value={g}>{g}</option>)}
+          </select>
+        </div>
+
+        {/* 場所 */}
+        <div style={{ marginBottom: 10, background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 10, padding: "10px 14px", display: "flex", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>競艇場</span>
+          <select value={venue} onChange={e => { setVenue(e.target.value); setResult(null); }}
+            style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 8px", fontSize: 14, outline: "none" }}>
+            <option value="00">場所を選択</option>
+            {Object.entries(VENUE_IN_RATE).map(([code, v]) => (
+              <option key={code} value={code}>{v.name}（イン{v.rate}%）</option>
+            ))}
+          </select>
+          {venue !== "00" && (
+            <div style={{ fontSize: 11, padding: "4px 8px", borderRadius: 6, flexShrink: 0,
+              background: VENUE_IN_RATE[venue]?.rate >= 58 ? "#0d3a00" : VENUE_IN_RATE[venue]?.rate >= 53 ? "#0d2a0a" : "#2a1a00",
+              color: VENUE_IN_RATE[venue]?.rate >= 58 ? "#00ff88" : VENUE_IN_RATE[venue]?.rate >= 53 ? "#88ff44" : "#ffaa00" }}>
+              {VENUE_IN_RATE[venue]?.rate >= 58 ? "🔒イン強" : VENUE_IN_RATE[venue]?.rate >= 53 ? "📊標準" : "🌀荒れやすい"}
+            </div>
+          )}
+        </div>
+        {venue !== "00" && VENUE_TRAIT[venue] && (
+          <div style={{ marginTop: -4, marginBottom: 10, padding: "6px 14px", fontSize: 11, color: "#88bbdd", display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <span>💧 水面特性: {VENUE_TRAIT[venue].note}</span>
+            {VENUE_TRAIT[venue].makuri >= 2 && <span style={{ color: "#ff88ff" }}>まくり◎</span>}
+            {VENUE_TRAIT[venue].sashi >= 2 && <span style={{ color: "#88ccff" }}>差し◎</span>}
+            {VENUE_TRAIT[venue].in >= 2 && <span style={{ color: "#00ff88" }}>イン◎</span>}
+          </div>
+        )}
+
+        {/* 平和島：潮位入力 */}
+        {(venue === "04" || venue === "20") && (
+          <div style={{ marginBottom: 10, background: "#0a1e2a", border: "1px solid #1a5a6b", borderRadius: 10, padding: "10px 14px" }}>
+            <div style={{ fontSize: 12, color: "#00ccdd", fontWeight: 700, marginBottom: 8 }}>
+              🌊 {venue === "04" ? "平和島は潮位がイン逃げに影響" : "若松は潮位がイン逃げに影響（80cm以上で有利）"}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>潮位</span>
+              <input value={tideLevel} onChange={e => { setTideLevel(e.target.value); setResult(null); }} placeholder={venue === "04" ? "例: 150" : "例: 90"} inputMode="numeric"
+                style={{ width: 70, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 8px", fontSize: 13, outline: "none", textAlign: "center" }} />
+              <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>cm</span>
+              <select value={tideType} onChange={e => setTideType(e.target.value)}
+                style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 4px", fontSize: 13, outline: "none" }}>
+                <option value="">潮（任意）</option>
+                {["大潮","中潮","小潮","長潮","若潮"].map(t => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </div>
+            {tideLevel && !isNaN(parseFloat(tideLevel)) && venue === "04" && (
+              <div style={{ fontSize: 11, marginTop: 6, color: parseFloat(tideLevel) >= 175 ? "#00ff88" : parseFloat(tideLevel) >= 120 ? "#ffcc44" : "#ff6b6b" }}>
+                {parseFloat(tideLevel) >= 175 ? "🔒 高潮位：イン逃げ有利（60%以上）"
+                  : parseFloat(tideLevel) >= 120 ? "📊 中潮位：イン逃げ40%台"
+                  : "🌀 低潮位：イン逃げ不利（30%台）→ 差し・まくり狙い"}
+              </div>
+            )}
+            {tideLevel && !isNaN(parseFloat(tideLevel)) && venue === "20" && (
+              <div style={{ fontSize: 11, marginTop: 6, color: parseFloat(tideLevel) >= 80 ? "#00ff88" : "#ff6b6b" }}>
+                {parseFloat(tideLevel) >= 80 ? "🔒 潮位80cm以上：イン逃げしやすい" : "🌀 潮位80cm未満：イン逃げ不利 → 差し・まくり狙い"}
+              </div>
+            )}
+            {venue === "20" && (
+              <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>潮の流れ</span>
+                <select value={tideFlow} onChange={e => { setTideFlow(e.target.value); setResult(null); }}
+                  style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 4px", fontSize: 13, outline: "none" }}>
+                  <option value="">不明</option>
+                  <option value="追い潮">追い潮（満潮へ・イン有利）</option>
+                  <option value="向かい潮">向かい潮（干潮へ・まくり有利）</option>
+                </select>
+              </div>
+            )}
+          </div>
+        )}
+        <div style={{ marginBottom: 10, background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 10, padding: "10px 14px", display: "flex", alignItems: "center", gap: 10 }}>
+          <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>風</span>
+          <select value={windDir} onChange={e => { setWindDir(e.target.value); setResult(null); }}
+            style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 6px", fontSize: 13, outline: "none" }}>
+            {["無風","向かい風","追い風","横風（左）","横風（右）"].map(d => <option key={d} value={d}>{d}</option>)}
+          </select>
+          <input value={windSpd} onChange={e => { setWindSpd(e.target.value); setResult(null); }} placeholder="0" inputMode="decimal"
+            style={{ width: 46, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 6px", fontSize: 13, outline: "none", textAlign: "center" }} />
+          <span style={{ fontSize: 11, color: "#6b8ab8", flexShrink: 0 }}>m/s</span>
+          {windDir !== "無風" && parseFloat(windSpd) >= 3 && (
+            <div style={{ fontSize: 11, padding: "4px 8px", borderRadius: 6, flexShrink: 0,
+              background: windDir === "向かい風" ? "#0d3a00" : windDir === "追い風" ? "#0a1e3d" : "#2a1a00",
+              color: windDir === "向かい風" ? "#00ff88" : windDir === "追い風" ? "#00c6ff" : "#ffaa00" }}>
+              {windDir === "向かい風" ? "🔒イン有利" : windDir === "追い風" ? "🌊アウト有利" : "🌀荒れ注意"}
+            </div>
+          )}
+        </div>
+
+        {/* 福岡：干潮/満潮の状態 */}
+        {venue === "22" && (
+          <div style={{ marginBottom: 10, background: "#0a1e2a", border: "1px solid #1a5a6b", borderRadius: 10, padding: "10px 14px" }}>
+            <div style={{ fontSize: 12, color: "#00ccdd", fontWeight: 700, marginBottom: 8 }}>🌊 福岡は干潮/満潮が1号艇に影響</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>潮の状態</span>
+              <select value={tideState} onChange={e => { setTideState(e.target.value); setResult(null); }}
+                style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 4px", fontSize: 13, outline: "none" }}>
+                <option value="">不明</option>
+                <option value="干潮">干潮（1号艇有利・63%）</option>
+                <option value="満潮">満潮（基本・53%）</option>
+              </select>
+            </div>
+            {tideState && (
+              <div style={{ fontSize: 11, marginTop: 6, color: tideState === "干潮" ? "#00ff88" : "#ffcc44" }}>
+                {tideState === "干潮" ? "🔒 干潮：1号艇のイン逃げ有利" : "📊 満潮：基本。3コースに捲り巧者がいると1号艇が崩れやすい"}
+              </div>
+            )}
+          </div>
+        )}
+        <div style={{ marginBottom: 10, background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 10, padding: "10px 14px" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+            <span style={{ fontSize: 12, color: "#6b8ab8" }}>展示並び順</span>
+            <button onClick={resetOrder} style={{ fontSize: 11, padding: "3px 8px", background: "#0a2040", border: "1px solid #1a3a6b", borderRadius: 5, color: "#6b8ab8", cursor: "pointer" }}>リセット</button>
+          </div>
+          {/* 選択済み */}
+          <div style={{ display: "flex", gap: 6, marginBottom: 8, minHeight: 34, alignItems: "center" }}>
+            {orderSelected.length === 0
+              ? <span style={{ fontSize: 11, color: "#3a5a8b" }}>枠順通り（変更する場合は下をタップ）</span>
+              : orderSelected.map((lane, i) => (
+                <div key={i} style={{ position: "relative" }}>
+                  <LaneBadge lane={lane} size={32} />
+                  <div style={{ position: "absolute", top: -5, right: -5, width: 14, height: 14, borderRadius: "50%", background: "#00c6ff", color: "#000", fontSize: 8, fontWeight: 900, display: "flex", alignItems: "center", justifyContent: "center" }}>{i + 1}</div>
+                </div>
+              ))
+            }
+          </div>
+          {/* 未選択 */}
+          <div style={{ display: "flex", gap: 6 }}>
+            {[1,2,3,4,5,6].filter(l => !orderSelected.includes(l)).map(lane => (
+              <div key={lane} onClick={() => tapLane(lane)} style={{ opacity: 0.45, cursor: "pointer" }}>
+                <LaneBadge lane={lane} size={32} />
+              </div>
+            ))}
+            {orderSelected.length === 6 && <span style={{ fontSize: 11, color: "#00ff88", alignSelf: "center" }}>✓ 確定</span>}
+          </div>
+        </div>
+
+        {/* 入力テーブル */}
+        <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 12, overflow: "hidden", marginBottom: 14 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "32px 1fr 1fr 32px 1fr 46px 36px 52px", gap: 4, padding: "8px 10px", background: "#060e1e", fontSize: 10, color: "#6b8ab8", textAlign: "center" }}>
+            <div>枠</div><div>1周</div><div>展示</div><div>F</div><div>ST</div><div>級</div><div>性別</div><div>SUM差</div>
+          </div>
+          {boats.map((b, i) => {
+            const sd = boatsWithSum[i].sumDiff;
+            return (
+              <div key={b.lane} style={{ display: "grid", gridTemplateColumns: "32px 1fr 1fr 32px 1fr 46px 36px 52px", gap: 4, padding: "7px 10px", alignItems: "center", borderTop: "1px solid #0a2040" }}>
+                <LaneBadge lane={b.lane} size={26} />
+                <input ref={el => inputRefs.current[i*3] = el} value={b.lap1} onChange={e => updateBoat(i,"lap1",e.target.value)} onKeyDown={e => handleKeyDown(e,i,0)} placeholder="37.08" inputMode="decimal" style={CI} />
+                <input ref={el => inputRefs.current[i*3+1] = el} value={b.exhibition} onChange={e => updateBoat(i,"exhibition",e.target.value)} onKeyDown={e => handleKeyDown(e,i,1)} placeholder="6.83" inputMode="decimal" style={CI} />
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <div onClick={() => updateBoat(i,"isF",!b.isF)} style={{ width: 24, height: 24, borderRadius: 4, cursor: "pointer", background: b.isF ? "#6b0a0a" : "#060e1e", border: `2px solid ${b.isF ? "#ff4444" : "#1a3a6b"}`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, fontWeight: 900, color: "#ff4444", userSelect: "none" }}>{b.isF ? "F" : ""}</div>
+                </div>
+                <input ref={el => inputRefs.current[i*3+2] = el} value={b.st} onChange={e => updateBoat(i,"st",e.target.value)} onKeyDown={e => handleKeyDown(e,i,2)} placeholder=".07" inputMode="decimal" style={{ ...CI, color: b.isF ? "#ff4444" : "#e8f0fe" }} />
+                <select value={b.grade} onChange={e => updateBoat(i,"grade",e.target.value)} style={{ ...CI, padding: "6px 2px", fontSize: 11 }}>
+                  {["A1","A2","B1","B2"].map(g => <option key={g} value={g}>{g}</option>)}
+                </select>
+                <div onClick={() => updateBoat(i,"gender",b.gender==="M"?"F":"M")} style={{ display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontSize: 14, fontWeight: 700, color: b.gender==="F" ? "#ff88cc" : "#88ccff", userSelect: "none" }}>{b.gender==="F" ? "♀" : "♂"}</div>
+                <div style={{ fontSize: 12, fontWeight: 700, textAlign: "center", color: sumColor(sd) }}>{sumLabel(sd)}</div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* SUM差ランキング */}
+        {allFilled && !result && (
+          <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 10, padding: "12px 14px", marginBottom: 14 }}>
+            <div style={{ fontSize: 10, letterSpacing: 3, color: "#00c6ff", marginBottom: 4, textTransform: "uppercase" }}>⚡ シンSUM理論ランキング</div>
+            <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 10 }}>
+              展示T＋周回T＋{boatsWithSum.find(b => b.sumType)?.sumType === "直線" ? "直線T" : boatsWithSum.find(b => b.sumType)?.sumType === "回り足" ? "回り足" : "（直線/回り足）"}の3要素で評価
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {[...boatsWithSum].sort((a,b) => (b.sumDiff??-99)-(a.sumDiff??-99)).map((b,i) => (
+                <div key={b.lane} style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 11, color: "#3a5a8b", width: 16 }}>{i+1}</span>
+                  <LaneBadge lane={b.lane} size={22} />
+                  <div style={{ flex: 1, background: "#060e1e", borderRadius: 4, height: 6, overflow: "hidden" }}>
+                    <div style={{ width: `${Math.max(0,Math.min(100,((b.sumDiff??0)+1)/2*100))}%`, height: "100%", background: (b.sumDiff??0)>0?"linear-gradient(90deg,#00c6ff,#00ff88)":"#ff4444", borderRadius: 4 }} />
+                  </div>
+                  <span style={{ fontSize: 13, fontWeight: 700, width: 44, textAlign: "right", color: sumColor(b.sumDiff) }}>{sumLabel(b.sumDiff)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ボタン */}
+        <div style={{ display: "flex", gap: 10, marginBottom: 20 }}>
+          <button onClick={() => analyze()} disabled={!allFilled} style={{ flex: 1, padding: "14px", background: allFilled?"linear-gradient(135deg,#0072ff,#00c6ff)":"#0a1628", color: allFilled?"#fff":"#3a5a8b", border: allFilled?"none":"1px solid #1a3a6b", borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: allFilled?"pointer":"not-allowed" }}>🔍 予想を見る</button>
+          <button onClick={reset} style={{ padding: "14px 16px", background: "#0a1628", border: "1px solid #1a3a6b", color: "#6b8ab8", borderRadius: 10, fontSize: 13, cursor: "pointer" }}>リセット</button>
+        </div>
+
+        {/* 結果 */}
+        {result && (() => {
+          const pred = result.prediction;
+          const maxS = maxScore;
+          return (
+            <div>
+              {/* 見送り判定 */}
+              {result.mikokuri && (
+                <div style={{
+                  background: result.mikokuri.level === "skip" ? "linear-gradient(135deg,#2a0a0a,#1a0505)"
+                    : result.mikokuri.level === "caution" ? "linear-gradient(135deg,#2a1f0a,#1a1405)"
+                    : "linear-gradient(135deg,#0a2a1a,#051a10)",
+                  border: `1px solid ${result.mikokuri.color}44`,
+                  borderRadius: 12, padding: 16, marginBottom: 16
+                }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: result.mikokuri.reasons.length ? 10 : 0 }}>
+                    <span style={{ fontSize: 18, fontWeight: 900, color: result.mikokuri.color }}>{result.mikokuri.label}</span>
+                    <span style={{ fontSize: 11, color: "#6b8ab8" }}>荒れ度 {result.mikokuri.riskScore}</span>
+                  </div>
+                  {result.mikokuri.reasons.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {result.mikokuri.reasons.map((r, i) => (
+                        <span key={i} style={{ fontSize: 11, padding: "3px 8px", borderRadius: 5, background: "#00000033", color: "#c8d4e8" }}>{r}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 万舟妙味アラート */}
+              {result.manshu && (
+                <div style={{ background: "linear-gradient(135deg,#2a1a3a,#1a0a2a)", border: "1px solid #aa44ff66", borderRadius: 12, padding: 16, marginBottom: 16, position: "relative", overflow: "hidden" }}>
+                  <div style={{ position: "absolute", top: -10, right: -10, fontSize: 60, opacity: 0.1 }}>💰</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                    <span style={{ fontSize: 17, fontWeight: 900, color: "#cc88ff" }}>💰 特大万舟の妙味</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "#d8c8e8", marginBottom: 10, lineHeight: 1.5 }}>
+                    {result.manshu.venueName}はイン{result.manshu.inRate}%の堅い水面。みんなが1号艇から買うため、荒れると配当が跳ねやすいです。
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+                    {result.manshu.reasons.map((r, i) => (
+                      <span key={i} style={{ fontSize: 11, padding: "3px 8px", borderRadius: 5, background: "#aa44ff22", color: "#e8c8ff" }}>{r}</span>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, color: "#cc88ff", background: "#00000033", borderRadius: 6, padding: "8px 10px" }}>
+                    💡 1号艇を頭から外した買い目（{result.manshu.topLane}号艇頭など）に妙味あり。少点数で高配当を狙う価値があります
+                  </div>
+                </div>
+              )}
+
+              {/* 決まり手の噛み合いアラート */}
+              {result.kamiai && result.kamiai.length > 0 && (
+                <div style={{ background: "linear-gradient(135deg,#0a2a2a,#05181a)", border: "1px solid #00ccaa66", borderRadius: 12, padding: 16, marginBottom: 16 }}>
+                  <div style={{ fontSize: 15, fontWeight: 900, color: "#00ddbb", marginBottom: 8 }}>🎯 決まり手の噛み合い</div>
+                  <div style={{ fontSize: 11, color: "#aaccdd", marginBottom: 10, lineHeight: 1.5 }}>
+                    1号艇のやられ率と相手艇の決め率が噛み合っています。展開が決まりやすい組み合わせです。
+                  </div>
+                  {result.kamiai.map((k, i) => (
+                    <div key={i} style={{ display: "flex", alignItems: "center", gap: 8, background: "#00000033", borderRadius: 8, padding: "8px 10px", marginBottom: 6 }}>
+                      <LaneBadge lane={k.lane} size={28} />
+                      <div style={{ flex: 1, fontSize: 12, color: "#e8f0fe" }}>
+                        <span style={{ fontWeight: 700, color: k.type === "差し" ? "#88ccff" : "#ff88ff" }}>{k.type}</span>
+                        が噛み合う
+                        <div style={{ fontSize: 10, color: "#88aabb", marginTop: 2 }}>
+                          1号艇の{k.type === "差し" ? "差され" : "捲られ"}率{k.boat1Rate}% × {k.lane}号艇の{k.type}率{k.boatRate}%
+                          {k.traitBoost && <span style={{ color: "#00ddbb" }}> ＋水面相性◎</span>}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 決まり手データ一覧（予想の参考用） */}
+              {result.ranked.some(b => b.sashiRate !== null || b.makuriRate !== null || b.makurizashiRate !== null) && (() => {
+                const b1 = result.ranked.find(b => b.lane === 1);
+                return (
+                  <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 12, padding: 16, marginBottom: 16 }}>
+                    <div style={{ fontSize: 10, letterSpacing: 3, color: "#00c6ff", marginBottom: 4, textTransform: "uppercase" }}>🎲 決まり手データ</div>
+                    <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 12 }}>予想を考える時の参考に（直近1年または6ヶ月）</div>
+                    {/* 1号艇のやられ率 */}
+                    {b1 && (b1.nigeRate !== null || b1.sasare1 !== null || b1.makurare1 !== null) && (
+                      <div style={{ background: "#060e1e", borderRadius: 8, padding: "10px 12px", marginBottom: 10 }}>
+                        <div style={{ fontSize: 11, color: "#ffcc44", fontWeight: 700, marginBottom: 6 }}>1号艇の傾向</div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          {b1.nigeRate !== null && <span style={{ fontSize: 12, color: "#00ff88" }}>逃げ {b1.nigeRate}%</span>}
+                          {b1.sasare1 !== null && <span style={{ fontSize: 12, color: b1.sasare1 >= 15 ? "#ff6b6b" : "#88aabb" }}>差され {b1.sasare1}%</span>}
+                          {b1.makurare1 !== null && <span style={{ fontSize: 12, color: b1.makurare1 >= 10 ? "#ff6b6b" : "#88aabb" }}>捲られ {b1.makurare1}%</span>}
+                          {b1.makurizashisare1 !== null && <span style={{ fontSize: 12, color: b1.makurizashisare1 >= 10 ? "#ff6b6b" : "#88aabb" }}>捲られ差 {b1.makurizashisare1}%</span>}
+                        </div>
+                      </div>
+                    )}
+                    {/* 2〜6号艇の決め率 */}
+                    <div style={{ display: "grid", gridTemplateColumns: "auto 1fr 1fr 1fr", gap: "6px 10px", alignItems: "center", fontSize: 11 }}>
+                      <div style={{ color: "#6b8ab8" }}>艇</div>
+                      <div style={{ color: "#88ccff", textAlign: "center" }}>差し率</div>
+                      <div style={{ color: "#ff88ff", textAlign: "center" }}>捲り率</div>
+                      <div style={{ color: "#ffaa66", textAlign: "center" }}>まくり差し率</div>
+                      {[2,3,4,5,6].map(lane => {
+                        const b = result.ranked.find(x => x.lane === lane);
+                        if (!b) return null;
+                        const fmt = (v, hi) => v === null ? "−" : <span style={{ color: v >= hi ? "#00ff88" : v === 0 ? "#55677a" : "#e8f0fe", fontWeight: v >= hi ? 700 : 400 }}>{v}%</span>;
+                        return (
+                          <Fragment key={lane}>
+                            <div><LaneBadge lane={lane} size={22} /></div>
+                            <div style={{ textAlign: "center" }}>{fmt(b.sashiRate, 9)}</div>
+                            <div style={{ textAlign: "center" }}>{fmt(b.makuriRate, 10)}</div>
+                            <div style={{ textAlign: "center" }}>{fmt(b.makurizashiRate, 5)}</div>
+                          </Fragment>
+                        );
+                      })}
+                    </div>
+                    <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 10, lineHeight: 1.5 }}>緑＝高め（差し9%／捲り10%／まくり差し5%以上）。1号艇のやられ率と相手の決め率が噛み合うと荒れやすい。</div>
+                  </div>
+                );
+              })()}
+
+              {/* この場の攻略ポイント（攻略情報がある場のみ表示） */}
+              {VENUE_GUIDE[venue] && (
+                <div style={{ background: "linear-gradient(135deg,#0a1e2a,#0a1628)", border: "1px solid #1a5a6b", borderRadius: 12, padding: 16, marginBottom: 16 }}>
+                  <div style={{ fontSize: 10, letterSpacing: 3, color: "#00ddbb", marginBottom: 4, textTransform: "uppercase" }}>📖 この場の攻略ポイント</div>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: "#00ccdd", marginBottom: 10 }}>{VENUE_GUIDE[venue].title}</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                    {VENUE_GUIDE[venue].points.map((pt, idx) => (
+                      <div key={idx} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                        <span style={{ color: "#00ddbb", fontSize: 13, flexShrink: 0, lineHeight: 1.5 }}>▸</span>
+                        <span style={{ fontSize: 12.5, color: "#cfe0f5", lineHeight: 1.5 }}>{pt}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 10 }}>※スコアにはこれらの条件が自動反映されています</div>
+                </div>
+              )}
+              {/* スリット隊形の予想 */}
+              {result.formation && result.formation.formation && (
+                <div style={{ background: result.formation.inAdj > 0 ? "#0a2a1a" : result.formation.inAdj < 0 ? "#2a1015" : "#0a1628", border: `1px solid ${result.formation.inAdj > 0 ? "#1a6b3a" : result.formation.inAdj < 0 ? "#6b1a2a" : "#1a3a6b"}`, borderRadius: 12, padding: 16, marginBottom: 16 }}>
+                  <div style={{ fontSize: 10, letterSpacing: 3, color: "#00c6ff", marginBottom: 4, textTransform: "uppercase" }}>🏁 スリット隊形の予想</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 6 }}>
+                    <span style={{ fontSize: 16, fontWeight: 900, color: result.formation.inAdj > 0 ? "#00ff88" : result.formation.inAdj < 0 ? "#ff6b6b" : "#cfe0f5" }}>{result.formation.formation}</span>
+                    {result.formation.inAdj !== 0 && (
+                      <span style={{ fontSize: 12, fontWeight: 700, color: result.formation.inAdj > 0 ? "#00ff88" : "#ff6b6b" }}>
+                        イン({result.formation.inLane || 1}号艇) {result.formation.inAdj > 0 ? "+" : ""}{result.formation.inAdj}点
+                      </span>
+                    )}
+                  </div>
+                  {result.formation.note && <div style={{ fontSize: 12, color: "#cfe0f5", marginTop: 6, lineHeight: 1.5 }}>{result.formation.note}</div>}
+                  <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 8 }}>※展示ST（なければ平均ST）から隊形を推定。スコアに反映済み。</div>
+                </div>
+              )}
+              {(() => {
+                const stBoats = result.ranked.filter(b => !isNaN(parseFloat(b.st)));
+                if (stBoats.length === 0) return null;
+                const order = orderSelected.length === 6 ? orderSelected : [1,2,3,4,5,6];
+                const lineup = order.map(lane => result.ranked.find(b => b.lane === lane)).filter(Boolean);
+                const sts = stBoats.map(b => parseFloat(b.st));
+                const minST = Math.min(...sts);
+                const maxST = Math.max(...sts);
+                const range = (maxST - minST) || 0.1;
+                const lineX = 78; // スタートラインの位置（右寄り %）
+                return (
+                  <div style={{ background: "linear-gradient(180deg,#1a6cb5,#0d4a85)", border: "1px solid #1a4a8b", borderRadius: 12, padding: "14px 12px", marginBottom: 16, overflow: "hidden" }}>
+                    <div style={{ fontSize: 10, letterSpacing: 3, color: "#cfe8ff", marginBottom: 10, textTransform: "uppercase", fontWeight: 700 }}>スタート展示</div>
+                    <div style={{ position: "relative", background: "linear-gradient(180deg,#2a8fd0,#1a72b8)", borderRadius: 8, padding: "8px 0", overflow: "hidden" }}>
+                      {/* 水面の波模様 */}
+                      <div style={{ position: "absolute", inset: 0, opacity: 0.15, backgroundImage: "repeating-linear-gradient(90deg, transparent, transparent 18px, #fff 18px, #fff 19px)" }} />
+                      {/* スタートライン（黄色） */}
+                      <div style={{ position: "absolute", left: `${lineX}%`, top: 4, bottom: 4, width: 3, background: "#ffe600", zIndex: 2, boxShadow: "0 0 6px #ffe60099" }} />
+                      {lineup.map((b) => {
+                        const st = parseFloat(b.st);
+                        const isF = b.isF;
+                        // STが速いほどラインに近い（右）、遅いほど離れる（左）
+                        // F艇はラインを超える
+                        let pos;
+                        if (isF) pos = lineX + 4;
+                        else pos = lineX - 6 - ((st - minST) / range) * 48;
+                        return (
+                          <div key={b.lane} style={{ position: "relative", height: 30, display: "flex", alignItems: "center" }}>
+                            {/* 艇（号艇色） */}
+                            <div style={{ position: "absolute", left: `${pos}%`, transition: "left 0.7s ease", display: "flex", alignItems: "center", gap: 6, zIndex: 3 }}>
+                              <div style={{
+                                width: 0, height: 0,
+                                borderTop: "9px solid transparent",
+                                borderBottom: "9px solid transparent",
+                                borderLeft: `18px solid ${LANE_COLORS[b.lane-1].bg === "#fff" ? "#e8e8e8" : LANE_COLORS[b.lane-1].bg}`,
+                                filter: "drop-shadow(1px 1px 2px rgba(0,0,0,0.4))"
+                              }} />
+                              <span style={{ fontSize: 13, fontWeight: 900, color: isF ? "#ff2222" : "#fff", textShadow: "0 1px 2px rgba(0,0,0,0.6)" }}>
+                                {isF ? `F${st.toFixed(2).replace("0.",".")}` : st.toFixed(2).replace("0.",".")}
+                              </span>
+                            </div>
+                            {/* 枠番（左端） */}
+                            <div style={{ position: "absolute", left: 4, zIndex: 3 }}>
+                              <LaneBadge lane={b.lane} size={22} />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div style={{ fontSize: 9, color: "#cfe8ff99", textAlign: "right", marginTop: 4, paddingRight: `${100-lineX}%` }}>
+                      スタートライン →
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* 結果エリアの期間切り替えタブ（勝率・平均STを貼り付け済みの時） */}
+              {(pasteWin.trim() || pasteST.trim()) && (
+                <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 12, padding: "12px 16px", marginBottom: 16 }}>
+                  <div style={{ fontSize: 10, letterSpacing: 2, color: "#00c6ff", marginBottom: 8, textTransform: "uppercase" }}>📅 データ期間で切り替え</div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {["今期","6ヶ月","3ヶ月","1ヶ月"].map(p => (
+                      <button key={p} onClick={() => changePeriod(p)} style={{
+                        flex: 1, padding: "8px 0", fontSize: 13, borderRadius: 8, cursor: "pointer",
+                        background: dataPeriod === p ? "linear-gradient(135deg,#0072ff,#00c6ff)" : "#060e1e",
+                        color: dataPeriod === p ? "#fff" : "#6b8ab8",
+                        border: `1px solid ${dataPeriod === p ? "#00c6ff" : "#1a3a6b"}`,
+                        fontWeight: dataPeriod === p ? 700 : 400,
+                      }}>{p}</button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 8 }}>タップで勝率・平均ST・順位とスコアがその期間で再計算されます</div>
+                </div>
+              )}
+
+              {/* コース別1着率 × 評価の可視化 */}
+              {venue !== "00" && COURSE_RATE[venue] && (() => {
+                const baseRates = COURSE_RATE[venue];
+                // スコアを1着率の予測に変換（スコア順位とコース平均をブレンド）
+                const scores = result.ranked.map(b => b.score);
+                const maxSc = Math.max(...scores);
+                const minSc = Math.min(...scores);
+                const range = maxSc - minSc || 1;
+                // 各艇の評価1着率：コース平均をベースにスコアで補正
+                const estimated = {};
+                result.ranked.forEach(b => {
+                  const base = baseRates[b.lane - 1];
+                  const scoreNorm = (b.score - minSc) / range; // 0〜1
+                  // スコアが高いほどコース平均より上振れ
+                  const adjusted = base * (0.6 + scoreNorm * 0.8);
+                  estimated[b.lane] = adjusted;
+                });
+                const maxEst = Math.max(...Object.values(estimated), ...baseRates);
+                return (
+                  <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 12, padding: 16, marginBottom: 16 }}>
+                    <div style={{ fontSize: 10, letterSpacing: 3, color: "#00c6ff", marginBottom: 4, textTransform: "uppercase" }}>コース別1着率 × 評価</div>
+                    <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 12 }}>{VENUE_IN_RATE[venue].name}の平均（灰）と今回の評価（青）の比較</div>
+                    {[1,2,3,4,5,6].map(lane => {
+                      const base = baseRates[lane - 1];
+                      const est = estimated[lane];
+                      const diff = est - base;
+                      return (
+                        <div key={lane} style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
+                          <LaneBadge lane={lane} size={24} />
+                          <div style={{ flex: 1 }}>
+                            {/* コース平均（灰） */}
+                            <div style={{ position: "relative", height: 18, marginBottom: 2 }}>
+                              <div style={{ position: "absolute", top: 0, left: 0, height: 8, width: `${base/maxEst*100}%`, background: "#2a3a50", borderRadius: 3 }} />
+                              <div style={{ position: "absolute", top: 9, left: 0, height: 8, width: `${est/maxEst*100}%`, background: diff >= 0 ? "linear-gradient(90deg,#0072ff,#00ff88)" : "linear-gradient(90deg,#0072ff,#ff6b6b)", borderRadius: 3 }} />
+                            </div>
+                          </div>
+                          <div style={{ width: 90, textAlign: "right", fontSize: 11 }}>
+                            <span style={{ color: "#6b8ab8" }}>{base.toFixed(1)}%</span>
+                            <span style={{ color: "#3a5a8b" }}> → </span>
+                            <span style={{ color: diff >= 0 ? "#00ff88" : "#ff6b6b", fontWeight: 700 }}>{est.toFixed(1)}%</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div style={{ fontSize: 9, color: "#3a5a8b", marginTop: 6, textAlign: "center" }}>
+                      上段＝場のコース平均　下段＝展示等を加味した今回の評価
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* 着率予測 */}
+              {result.rates && (
+                <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 12, padding: 16, marginBottom: 16 }}>
+                  <div style={{ fontSize: 10, letterSpacing: 3, color: "#00c6ff", marginBottom: 4, textTransform: "uppercase" }}>着率予測（総合評価ベース）</div>
+                  <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 12 }}>各艇がその着順以内に入る目安</div>
+                  {/* ヘッダー */}
+                  <div style={{ display: "grid", gridTemplateColumns: "32px 1fr 1fr 1fr", gap: 8, fontSize: 10, color: "#6b8ab8", marginBottom: 8, textAlign: "center" }}>
+                    <div></div><div>1着率</div><div>2着以内</div><div>3着以内</div>
+                  </div>
+                  {result.rates.sort((a,b) => b.win - a.win).map(r => (
+                    <div key={r.lane} style={{ display: "grid", gridTemplateColumns: "32px 1fr 1fr 1fr", gap: 8, alignItems: "center", marginBottom: 8 }}>
+                      <LaneBadge lane={r.lane} size={26} />
+                      {[
+                        { val: r.win, color: "#00c6ff" },
+                        { val: r.place2, color: "#00ff88" },
+                        { val: r.place3, color: "#88ccff" },
+                      ].map((c, idx) => (
+                        <div key={idx} style={{ position: "relative", background: "#060e1e", borderRadius: 6, height: 26, overflow: "hidden" }}>
+                          <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${c.val}%`, background: `${c.color}33`, borderRight: `2px solid ${c.color}` }} />
+                          <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 700, color: c.color }}>
+                            {c.val}%
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {pred && (
+                <div style={{ background: "linear-gradient(135deg,#0a1e3d,#0d2a50)", border: "1px solid #1a4a8b", borderRadius: 12, padding: 18, marginBottom: 16 }}>
+                  <div style={{ fontSize: 10, letterSpacing: 3, color: "#00c6ff", marginBottom: 14, textTransform: "uppercase" }}>予想</div>
+                  <div style={{ display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
+                    <div style={{ textAlign: "center" }}>
+                      <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 4 }}>◎ 頭</div>
+                      <LaneBadge lane={pred.honmei.lane} size={44} />
+                      <div style={{ fontSize: 10, color: "#00c6ff", marginTop: 3 }}>{pred.honmei.score.toFixed(1)}点</div>
+                      {pred.honmei.isDouble && <div style={{ fontSize: 9, color: "#aaff00" }}>⚡ダブル</div>}
+                      {pred.honmei.isSuperSlit && <div style={{ fontSize: 9, color: "#ff3355" }}>⚡一撃捲り</div>}
+                      {pred.honmei.isSlit && !pred.honmei.isSuperSlit && <div style={{ fontSize: 9, color: "#ff88ff" }}>🚨スリット</div>}
+                      {pred.honmei.isTenkai && <div style={{ fontSize: 9, color: "#ffcc44" }}>展開注意</div>}
+                    </div>
+                    <div style={{ textAlign: "center" }}>
+                      <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 4 }}>○ 2着軸</div>
+                      <div style={{ display: "flex", gap: 5, justifyContent: "center" }}>
+                        {pred.jiku.map(j => (
+                          <div key={j.lane} style={{ textAlign: "center" }}>
+                            <LaneBadge lane={j.lane} size={40} />
+                            <div style={{ fontSize: 9, color: "#e8f0fe", marginTop: 2 }}>{j.score.toFixed(1)}</div>
+                            {j.isF && <div style={{ fontSize: 8, color: "#ff4444" }}>F</div>}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div style={{ flex: 1, textAlign: "center" }}>
+                      <div style={{ fontSize: 10, color: "#6b8ab8", marginBottom: 4 }}>▲ 3着候補</div>
+                      <div style={{ display: "flex", gap: 5, justifyContent: "center" }}>
+                        {pred.candidates.map(c => (
+                          <div key={c.lane} style={{ textAlign: "center" }}>
+                            <LaneBadge lane={c.lane} size={34} />
+                            <div style={{ fontSize: 9, color: "#e8f0fe", marginTop: 2 }}>{c.score.toFixed(1)}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div style={{ textAlign: "center" }}>
+                      <div style={{ fontSize: 10, color: "#ff4444", marginBottom: 4 }}>✕ 切り</div>
+                      <LaneBadge lane={pred.kiri.lane} size={34} />
+                      <div style={{ fontSize: 10, color: "#ff4444", marginTop: 3 }}>{pred.kiri.score.toFixed(1)}点</div>
+                    </div>
+                  </div>
+                  <div style={{ borderTop: "1px solid #1a3a6b", paddingTop: 14 }}>
+                    {pred.hasSuperSlit && (
+                      <div style={{ background: "#3a0010", border: "1px solid #ff335544", borderRadius: 8, padding: "8px 12px", marginBottom: 10, fontSize: 11, color: "#ff8899", lineHeight: 1.5 }}>
+                        ⚡ {pred.superSlitBoats.map(s => `${s.lane}号艇`).join("・")}に一撃捲りの兆候。展開注意（{pred.tenkaiBoats.map(t => `${t.lane}`).join("・")}号艇）も警戒してください
+                      </div>
+                    )}
+                    {!oddsData && (
+                      <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 8, padding: "12px", fontSize: 12, color: "#6b8ab8", lineHeight: 1.6, textAlign: "center" }}>
+                        💰 買い目はオッズを貼ると出ます<br/>
+                        <span style={{ fontSize: 11 }}>上の「オッズ」タブで3連単オッズを貼り付けると、本命/中穴/大穴の買い目と資金配分が表示されます</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* オッズ別買い目（本命/中穴/大穴）＋プラス資金配分 */}
+                  {oddsData && (() => {
+                    const groups = genBuysByOdds(result.ranked, oddsData, result.prediction);
+                    const tabMap = { "本命": groups.honmei, "中穴": groups.chuuana, "大穴": groups.ooana };
+                    const tabDesc = { "本命": "〜20倍", "中穴": "20〜80倍", "大穴": "80倍〜" };
+                    const tabColor = { "本命": "#0072ff", "中穴": "#ffaa00", "大穴": "#ff4488" };
+                    const sliceN = t => t === "本命" ? 10 : 6; // 本命は本線＋折り返しで10点
+                    const picks = (tabMap[oddsTab] || []).slice(0, sliceN(oddsTab));
+                    const invest = parseInt(oddsInvest);
+                    const result2 = (!isNaN(invest) && invest > 0 && picks.length) ? allocateFunds(picks, invest) : null;
+                    // 期待値フィルター：EV=的中率×オッズ。1.0超えが妙味の目安
+                    const valueBuys = picks.filter(x => x.ev >= 1.0);
+                    const valueTabs = ["本命","中穴","大穴"].filter(t => (tabMap[t] || []).slice(0, sliceN(t)).some(x => x.ev >= 1.0));
+                    return (
+                      <div style={{ borderTop: "1px solid #1a3a6b", paddingTop: 14, marginTop: 14 }}>
+                        <div style={{ fontSize: 10, letterSpacing: 2, color: "#00c6ff", marginBottom: 8, textTransform: "uppercase" }}>💰 オッズ別買い目（期待値×プラス配分）</div>
+                        {/* 本命/中穴/大穴タブ */}
+                        <div style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                          {["本命","中穴","大穴"].map(t => (
+                            <button key={t} onClick={() => setOddsTab(t)} style={{
+                              flex: 1, padding: "8px 0", borderRadius: 8, cursor: "pointer", fontSize: 12,
+                              background: oddsTab === t ? tabColor[t] : "#060e1e",
+                              color: oddsTab === t ? "#fff" : "#6b8ab8",
+                              border: `1px solid ${oddsTab === t ? tabColor[t] : "#1a3a6b"}`,
+                              fontWeight: oddsTab === t ? 700 : 400,
+                            }}>{t}<span style={{ fontSize: 9, display: "block", opacity: 0.8 }}>{tabDesc[t]}</span></button>
+                          ))}
+                        </div>
+                        {/* 期待値フィルター判定 */}
+                        {valueTabs.length === 0 ? (
+                          <div style={{ background: "#2a0a10", border: "1px solid #6b1a2a", borderRadius: 8, padding: "10px 12px", marginBottom: 10 }}>
+                            <div style={{ fontSize: 13, color: "#ff6b6b", fontWeight: 700, marginBottom: 3 }}>🚫 見送り推奨</div>
+                            <div style={{ fontSize: 11, color: "#cfa0a8", lineHeight: 1.5 }}>どの帯にも期待値1.0超えの買い目がありません。評価とオッズが噛み合わないレースは買わないのが回収率を守ります。</div>
+                          </div>
+                        ) : valueBuys.length > 0 ? (
+                          <div style={{ background: "#0a2a1a", border: "1px solid #1a6b3a", borderRadius: 8, padding: "8px 12px", marginBottom: 10, fontSize: 12, color: "#00ff88", fontWeight: 700 }}>
+                            💎 期待値1.0超え {valueBuys.length}点（妙味あり）
+                          </div>
+                        ) : (
+                          <div style={{ background: "#2a1c00", border: "1px solid #6b4a1a", borderRadius: 8, padding: "8px 12px", marginBottom: 10, fontSize: 11, color: "#ffcc44", lineHeight: 1.5 }}>
+                            ⚠️ この帯はEV1.0未満のみ → <b>{valueTabs.join("・")}</b>タブに妙味あり
+                          </div>
+                        )}
+                        {picks.length === 0 ? (
+                          <div style={{ fontSize: 12, color: "#6b8ab8", padding: "12px", textAlign: "center" }}>この帯の買い目がありません</div>
+                        ) : (
+                          <>
+                            {/* 資金入力 */}
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 8, padding: "8px 12px" }}>
+                              <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>投資額</span>
+                              <input value={oddsInvest} onChange={e => setOddsInvest(e.target.value)} placeholder="例: 5000" inputMode="numeric"
+                                style={{ flex: 1, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "8px", fontSize: 15, fontWeight: 700, outline: "none", textAlign: "right" }} />
+                              <span style={{ fontSize: 12, color: "#6b8ab8", flexShrink: 0 }}>円</span>
+                            </div>
+                            {/* 買い目と配分 */}
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              {(result2 ? result2.alloc : picks).map((b, i) => (
+                                <div key={b.key} style={{ display: "flex", alignItems: "center", gap: 8, background: "#060e1e", borderRadius: 8, padding: "8px 10px", border: `1px solid ${b.ev >= 1.0 ? "#1a6b3a" : "#1a2a40"}` }}>
+                                  <span style={{ fontSize: 15, fontWeight: 700, color: "#e8f0fe", letterSpacing: 1, minWidth: 54 }}>{b.key}{b.ori && <span style={{ fontSize: 9, fontWeight: 700, color: "#00aa66", marginLeft: 3, verticalAlign: "top" }}>折</span>}</span>
+                                  <span style={{ fontSize: 12, color: "#ffaa00", minWidth: 46 }}>{b.odds}倍</span>
+                                  <span style={{ fontSize: 10, fontWeight: 700, minWidth: 42, color: b.ev >= 1.0 ? "#00ff88" : "#55677a" }}>EV{b.ev.toFixed(1)}</span>
+                                  {result2 ? (
+                                    <>
+                                      <span style={{ fontSize: 13, color: "#00c6ff", fontWeight: 700, minWidth: 52, textAlign: "right" }}>{b.amount}円</span>
+                                      <span style={{ fontSize: 11, color: "#00ff88", flex: 1, textAlign: "right" }}>→ {b.payout.toLocaleString()}円</span>
+                                    </>
+                                  ) : (
+                                    <span style={{ fontSize: 11, color: b.ev >= 1.0 ? "#00ff88" : "#6b8ab8", flex: 1, textAlign: "right" }}>{b.ev >= 1.0 ? "💎 妙味あり" : "期待値低め"}</span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                            {/* 配分サマリー */}
+                            {result2 && (
+                              <div style={{ marginTop: 10, background: result2.profitable ? "#0a2a1a" : "#2a1500", border: `1px solid ${result2.profitable ? "#1a6b3a" : "#6b3a1a"}`, borderRadius: 8, padding: "10px 12px" }}>
+                                {result2.profitable ? (
+                                  <>
+                                    <div style={{ fontSize: 13, color: "#00ff88", fontWeight: 700, marginBottom: 4 }}>✅ どれが当たってもプラス</div>
+                                    <div style={{ fontSize: 11, color: "#cfe0f5", lineHeight: 1.6 }}>
+                                      合成オッズ {result2.synthOdds.toFixed(2)}倍／投資 {result2.spent.toLocaleString()}円<br/>
+                                      払戻 {result2.minPayout.toLocaleString()}〜{result2.maxPayout.toLocaleString()}円（利益 +{(result2.minPayout - result2.spent).toLocaleString()}〜+{(result2.maxPayout - result2.spent).toLocaleString()}円）
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    <div style={{ fontSize: 13, color: "#ffaa44", fontWeight: 700, marginBottom: 4 }}>⚠️ この組み合わせはトリガミの可能性</div>
+                                    <div style={{ fontSize: 11, color: "#cfe0f5", lineHeight: 1.6 }}>
+                                      合成オッズ {result2.synthOdds.toFixed(2)}倍（1倍未満）。点数を減らすか、低オッズの買い目を外すとプラスにできます。
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                            <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 8 }}>※本命は本線＋軸の折り返し（折）で最大10点、中穴・大穴は最大6点。EV＝アプリ評価の的中率×オッズで1.0超えが妙味の目安。オッズ逆比例で配分しています。</div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {pred.ana && (
+                    <div style={{ borderTop: "1px solid #1a3a6b", paddingTop: 12, marginTop: 12 }}>
+                      <div style={{ fontSize: 10, color: "#ffaa00", marginBottom: 6 }}>△ 穴頭候補（荒れた時）</div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#1a1400", border: "1px solid #3a2a00", borderRadius: 8, padding: "8px 12px" }}>
+                        <LaneBadge lane={pred.ana.lane} size={32} />
+                        <div style={{ fontSize: 12, color: "#6b8ab8" }}>{pred.ana.lane}号艇　{pred.ana.grade}　SUM {sumLabel(pred.ana.sumDiff)}　{pred.ana.score.toFixed(1)}点</div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div style={{ fontSize: 10, letterSpacing: 3, color: "#6b8ab8", marginBottom: 10, textTransform: "uppercase" }}>艇別スコアランキング</div>
+              {(() => {
+                // 展示・1周タイムの速い順ランキングを計算
+                const exhSorted = result.ranked.filter(b => b.exhibition !== "" && !isNaN(parseFloat(b.exhibition))).map(b => parseFloat(b.exhibition)).sort((a,c) => a - c);
+                const lapSorted = result.ranked.filter(b => b.lap1 !== "" && !isNaN(parseFloat(b.lap1))).map(b => parseFloat(b.lap1)).sort((a,c) => a - c);
+                const exhRank = (v) => { const n = parseFloat(v); if (isNaN(n)) return 0; if (n === exhSorted[0]) return 1; if (n === exhSorted[1]) return 2; return 0; };
+                const lapRank = (v) => { const n = parseFloat(v); if (isNaN(n)) return 0; if (n === lapSorted[0]) return 1; if (n === lapSorted[1]) return 2; return 0; };
+                const rankColor = (r) => r === 1 ? "#ff5577" : r === 2 ? "#ffcc44" : "#e8f0fe";
+                return result.ranked.map((b, i) => {
+                  const er = exhRank(b.exhibition);
+                  const lr = lapRank(b.lap1);
+                  return (
+                  <div key={b.lane} style={{ background: "#0a1628", border: `1px solid ${i===0?"#0072ff":"#1a2a40"}`, borderRadius: 10, padding: "12px 14px", marginBottom: 8, display: "flex", alignItems: "center", gap: 12 }}>
+                  <LaneBadge lane={b.lane} size={34} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5, flexWrap: "wrap" }}>
+                      <span style={{ fontWeight: 700 }}>{b.name || `${b.lane}号艇`}</span>
+                      <span style={{ fontSize: 10, padding: "2px 5px", borderRadius: 4, background: b.grade==="A1"?"#0d3a6b":b.grade==="A2"?"#0d4a2b":"#3a2a0a", color: b.grade==="A1"?"#00c6ff":b.grade==="A2"?"#00ff88":"#ffaa00" }}>{b.grade}</span>
+                      {b.isF && <span style={{ fontSize: 10, padding: "2px 5px", borderRadius: 4, background: "#6b0a0a", color: "#ff4444" }}>F</span>}
+                      {b.gender==="F" && <span style={{ fontSize: 10, padding: "2px 5px", borderRadius: 4, background: "#3a0a2a", color: "#ff88cc", fontWeight: 700 }}>♀</span>}
+                      {b.isDouble && <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: "#1a3a00", color: "#aaff00", fontWeight: 700 }}>⚡ダブル</span>}
+                      {b.isSuperSlit && <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: "#3a0010", color: "#ff3355", fontWeight: 700 }}>⚡一撃捲り</span>}
+                      {b.isSlit && !b.isSuperSlit && <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: "#2a0a2a", color: "#ff88ff", fontWeight: 700 }}>🚨スリット</span>}
+                      {b.isTenkai && <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: "#2a2200", color: "#ffcc44", fontWeight: 700 }}>展開注意</span>}
+                      {b.isOkure && <span style={{ fontSize: 10, padding: "2px 6px", borderRadius: 4, background: "#002a2a", color: "#44ddcc", fontWeight: 700 }}>前艇出遅れ浮上</span>}
+                    </div>
+                    <ScoreBar value={b.score} max={maxS} />
+                    <div style={{ display: "flex", gap: 10, marginTop: 5, fontSize: 11, color: "#6b8ab8" }}>
+                      <span>SUM: <b style={{ color: sumColor(b.sumDiff) }}>{sumLabel(b.sumDiff)}</b></span>
+                      <span>1周: <b style={{ color: rankColor(lr) }}>{b.lap1 || "-"}{lr===1?" ①":lr===2?" ②":""}</b></span>
+                      <span>展示: <b style={{ color: rankColor(er) }}>{b.exhibition || "-"}{er===1?" ①":er===2?" ②":""}</b></span>
+                      <span>ST: <b style={{ color: b.isF?"#ff4444":"#e8f0fe" }}>{b.st||"-"}</b></span>
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "right", flexShrink: 0 }}>
+                    <div style={{ fontSize: 10, color: "#6b8ab8" }}>スコア</div>
+                    <div style={{ fontSize: 20, fontWeight: 900, color: i===0?"#00c6ff":"#e8f0fe" }}>{b.score.toFixed(1)}</div>
+                  </div>
+                </div>
+                  );
+                });
+              })()}
+              <button onClick={recordVerify} style={{ width: "100%", padding: "13px", marginTop: 16, background: "linear-gradient(135deg,#0a4a2b,#00aa66)", color: "#fff", border: "none", borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: "pointer" }}>📝 この予想を検証に記録</button>
+              <button onClick={reset} style={{ width: "100%", padding: "13px", marginTop: 8, background: "linear-gradient(135deg,#0d2247,#1a3a6b)", color: "#fff", border: "none", borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: "pointer" }}>🔄 次のレース</button>
+              <div style={{ fontSize: 11, color: "#3a5a8b", textAlign: "center", marginTop: 12 }}>※ 予想はあくまで参考です</div>
+            </div>
+          );
+        })()}
+
+        {/* 🧪 評価の検証（答え合わせ） */}
+        {verifyList.length > 0 && (
+          <div style={{ background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 12, padding: 16, marginTop: 16, marginBottom: 24 }}>
+            <div onClick={() => setShowVerify(!showVerify)} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }}>
+              <span style={{ fontSize: 12, letterSpacing: 2, color: "#00c6ff", textTransform: "uppercase", fontWeight: 700 }}>🧪 評価の検証（{verifyList.length}件）</span>
+              <span style={{ fontSize: 12, color: "#6b8ab8" }}>{showVerify ? "▲ 閉じる" : "▼ 開く"}</span>
+            </div>
+            {showVerify && (() => {
+              const resolved = verifyList.filter(r => r.result);
+              const hHits = resolved.filter(r => parseInt(r.result[0]) === r.topLane).length;
+              const avgP = resolved.length ? resolved.reduce((a, r) => a + (r.topP || 0), 0) / resolved.length : 0;
+              const tally = (fn) => {
+                let stake = 0, ret = 0;
+                resolved.forEach(r => {
+                  if (!r.tabs) return;
+                  ["本命","中穴","大穴"].forEach(t => (r.tabs[t] || []).forEach(b => {
+                    if (!fn(b, t, r)) return;
+                    stake += 100;
+                    if (b.key === r.result) ret += Math.round(100 * b.odds);
+                  }));
+                });
+                return { stake, roi: stake ? Math.round(ret / stake * 100) : null };
+              };
+              const allT = tally(() => true);
+              const honT = tally((b, t) => t === "本命");
+              const evT = tally(b => b.ev >= 1.0);
+              const skipT = tally((b, t, r) => r.skip === true);
+              const pct = (x) => x === null ? "—" : `${x}%`;
+              return (
+                <div style={{ marginTop: 12 }}>
+                  {resolved.length > 0 && (
+                    <div style={{ background: "#060e1e", borderRadius: 8, padding: "10px 12px", marginBottom: 12, fontSize: 12, color: "#cfe0f5", lineHeight: 1.8 }}>
+                      <div>本命艇の1着的中：<b style={{ color: "#00ff88" }}>{hHits}/{resolved.length}（{Math.round(hHits / resolved.length * 100)}%）</b>／予測平均 {avgP.toFixed(0)}%</div>
+                      <div>仮想回収率（100円均等）：全買い目 <b>{pct(allT.roi)}</b>・本命タブ <b>{pct(honT.roi)}</b>・EV1.0以上 <b style={{ color: "#00ff88" }}>{pct(evT.roi)}</b></div>
+                      <div>見送り推奨を買ってたら：<b style={{ color: "#ff8899" }}>{pct(skipT.roi)}</b>（低いほどフィルター正解）</div>
+                      {resolved.length < 20 && <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 4 }}>※20〜30件たまるまでは参考程度に（少数だとブレます）</div>}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {verifyList.slice(0, 12).map(r => (
+                      <div key={r.id} style={{ background: "#060e1e", borderRadius: 8, padding: "8px 10px", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 11, color: "#6b8ab8", minWidth: 118 }}>{(r.date || "").slice(5)} {r.venue} {r.raceNo}R</span>
+                        <span style={{ fontSize: 11, color: "#00c6ff" }}>◎{r.topLane}（{r.topP}%）</span>
+                        {r.skip === true && <span style={{ fontSize: 9, padding: "2px 5px", borderRadius: 4, background: "#2a0a10", color: "#ff6b6b", fontWeight: 700 }}>見送</span>}
+                        {r.result ? (
+                          <span style={{ fontSize: 12, fontWeight: 700, marginLeft: "auto", color: parseInt(r.result[0]) === r.topLane ? "#00ff88" : "#ff8899" }}>
+                            {r.result} {parseInt(r.result[0]) === r.topLane ? "✓" : "✗"}
+                          </span>
+                        ) : (
+                          <span style={{ display: "flex", gap: 6, marginLeft: "auto", alignItems: "center" }}>
+                            <input value={vDrafts[r.id] || ""} onChange={e => setVDrafts(prev => ({ ...prev, [r.id]: e.target.value }))} placeholder="着順132" inputMode="numeric"
+                              style={{ width: 74, background: "#0a1628", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "5px 6px", fontSize: 12, outline: "none", textAlign: "center" }} />
+                            <button onClick={() => resolveVerify(r.id)} style={{ padding: "5px 10px", background: "#0072ff", color: "#fff", border: "none", borderRadius: 6, fontSize: 11, fontWeight: 700, cursor: "pointer" }}>確定</button>
+                          </span>
+                        )}
+                        <button onClick={() => deleteVerify(r.id)} style={{ background: "none", border: "none", color: "#3a5a8b", fontSize: 13, cursor: "pointer", padding: "0 2px" }}>✕</button>
+                      </div>
+                    ))}
+                  </div>
+                  {verifyList.length > 12 && <div style={{ fontSize: 10, color: "#6b8ab8", marginTop: 8 }}>※直近12件を表示（集計は全{verifyList.length}件が対象）</div>}
+                  {/* バックアップ（書き出し／復元） */}
+                  <div style={{ marginTop: 12, borderTop: "1px solid #1a3a6b", paddingTop: 10 }}>
+                    <div onClick={() => setShowBackup(!showBackup)} style={{ fontSize: 11, color: "#6b8ab8", cursor: "pointer" }}>💾 バックアップ（書き出し／復元）{showBackup ? " ▲" : " ▼"}</div>
+                    {persistOK === false && (
+                      <div style={{ fontSize: 10, color: "#ffcc44", marginTop: 5, lineHeight: 1.5 }}>⚠️ この環境では閉じると記録が消える可能性があります。「書き出し」でコピー→メモ帳に保存し、次回開いたら貼り付けて「復元」してください。</div>
+                    )}
+                    {showBackup && (
+                      <div style={{ marginTop: 8 }}>
+                        <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                          <button onClick={exportBackup} style={{ flex: 1, padding: "8px 0", background: "#0a2040", border: "1px solid #1a3a6b", borderRadius: 8, color: "#00c6ff", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>📋 書き出し（コピー）</button>
+                          <button onClick={importBackup} style={{ flex: 1, padding: "8px 0", background: "#0a2a1a", border: "1px solid #1a6b3a", borderRadius: 8, color: "#00ff88", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>📥 復元</button>
+                        </div>
+                        <textarea value={backupText} onChange={e => setBackupText(e.target.value)}
+                          placeholder="「書き出し」でここに文字列が出ます。復元は保存した文字列をここに貼って📥"
+                          style={{ ...taStyle, height: 70, marginBottom: 0 }} />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const CI = { background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "6px 4px", fontSize: 13, width: "100%", outline: "none", textAlign: "center" };
+const taStyle = { width: "100%", height: 80, background: "#060e1e", border: "1px solid #1a3a6b", borderRadius: 6, color: "#e8f0fe", padding: "8px", fontSize: 12, outline: "none", resize: "vertical", marginBottom: 10, fontFamily: "monospace" };
+const applyBtn = { width: "100%", padding: "12px", background: "linear-gradient(135deg,#0072ff,#00c6ff)", color: "#fff", border: "none", borderRadius: 8, fontSize: 14, fontWeight: 700, cursor: "pointer" };
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+
+</script>
+</body>
+</html>
